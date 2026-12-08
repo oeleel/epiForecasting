@@ -398,6 +398,37 @@ def test_tried_table_omits_cites_when_action_cited_nothing():
     assert "| 1 | adjust_hyperparameter(name=max_depth, value=5) |" in md
 
 
+# ---- agent reasoning per iteration (the human-facing account of a batch run) --
+
+def test_reasoning_block_shows_diagnosis_rationale_and_expected_effect():
+    md = render_markdown(build_report(_result([101.67, 90.0])))
+
+    block = md[md.index("Agent reasoning, per iteration:"):md.index("Recommendation:")]
+    assert "- iter 1: adjust_hyperparameter(name=input_size, value=52) -> kept (new best)" in block
+    assert "  - Analyst: peak underprediction (focus: week3)" in block
+    assert "  - Engineer: widen the lookback" in block
+    assert "  - Expected: better peak fit" in block
+
+
+def test_reasoning_block_marks_a_regressed_iteration_reverted():
+    md = render_markdown(build_report(_result([101.67, 90.0, 120.0])))
+
+    assert "- iter 2: adjust_hyperparameter(name=input_size, value=52) -> reverted" in md
+
+
+def test_reasoning_block_skips_the_baseline():
+    md = render_markdown(build_report(_result([101.67, 90.0])))
+
+    block = md[md.index("Agent reasoning, per iteration:"):md.index("Recommendation:")]
+    assert "- iter 0" not in block
+
+
+def test_reasoning_block_absent_for_a_baseline_only_run():
+    md = render_markdown(build_report(_result([101.67])))
+
+    assert "Agent reasoning, per iteration:" not in md
+
+
 def test_lines_without_citation_keys_default_to_empty_lists():
     report = build_report(_result([101.67, 90.0]))
 

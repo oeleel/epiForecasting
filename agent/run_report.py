@@ -285,12 +285,10 @@ def render_markdown(report: RunReport, title: str | None = None) -> str:
     lines += _horizon_table(report)
     lines += _location_block(report)
 
-    diagnoses = [ln for ln in report.lines if ln.diagnosis_summary]
-    if diagnoses:
-        lines += ["", "Diagnoses:", ""]
-        for ln in diagnoses:
-            focus = f" (focus: {ln.suggested_focus})" if ln.suggested_focus else ""
-            lines.append(f"- iter {ln.iteration}: {ln.diagnosis_summary}{focus}")
+    reasoning = _reasoning_block(report)
+    if reasoning:
+        lines += ["", "Agent reasoning, per iteration:", ""]
+        lines += reasoning
 
     errors = [ln for ln in report.lines if ln.error]
     if errors:
@@ -699,6 +697,43 @@ def _tried_table(report: RunReport) -> list[str]:
             f"| {_pct(ln.delta_vs_prev)} | {_pct(ln.delta_vs_best_before)} |"
         )
     return rows
+
+
+def _reasoning_block(report: RunReport) -> list[str]:
+    """Per iteration: what the Analyst saw, what the Engineer changed and why, and the outcome.
+
+    A batch run on Rivanna has no one at the terminal, so this block is where a reader
+    follows the agent's reasoning instead of reading only the scores.
+    """
+    rows: list[str] = []
+    for ln in report.lines:
+        if not (ln.diagnosis_summary or ln.action_name):
+            continue
+        rows.append(f"- iter {ln.iteration}: {ln.action_label()} -> {_outcome(ln, report)}")
+        if ln.diagnosis_summary:
+            focus = f" (focus: {ln.suggested_focus})" if ln.suggested_focus else ""
+            rows.append(f"  - Analyst: {ln.diagnosis_summary}{focus}")
+        if ln.rationale:
+            rows.append(f"  - Engineer: {ln.rationale}")
+        if ln.expected_effect:
+            rows.append(f"  - Expected: {ln.expected_effect}")
+    return rows
+
+
+def _outcome(ln: IterationLine, report: RunReport) -> str:
+    """`kept (new best)` / `reverted` for a scored change, else the recorded status."""
+    if ln.error:
+        return "failed"
+    if ln.action_status != "applied":
+        return ln.action_status
+    verdict = "kept (new best)" if ln.became_best else "reverted"
+    if ln.target_value is None or ln.delta_vs_best_before is None:
+        return verdict
+    metric = report.target_metric
+    return (
+        f"{verdict}, {metric} {_metric_num(ln.target_value, metric)} "
+        f"({_pct(ln.delta_vs_best_before)} vs best so far)"
+    )
 
 
 def _phase_table(report: RunReport) -> list[str]:
