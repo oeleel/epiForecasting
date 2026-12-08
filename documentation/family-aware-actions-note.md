@@ -31,9 +31,13 @@ as `-> needs set_training_window, not available for this model`. The fact stays 
 statement itself is still true, but it no longer points at an action the model cannot take. XGBoost
 prompts are byte-identical to before (checked by diffing the rendered domain context).
 
-Not yet checked: whether the 2026-11-19 bank-family runs actually hit this. Their logs and run reports
-are on Rivanna under `/scratch/pfw5ty/epiForecasting/`; a line `Agent 2 output didn't validate` in a job
-log would confirm it. This needs the VPN.
+What the 2026-11-19 runs did (job logs 23164609 and 23165526, read 2026-12-08): no proposal failed
+validation, so the 8B model kept to the catalog. The hints still steered it, through the nearest
+parameter: on AutoETS and AutoARIMA it set `season_length=12` ("the growth phase requires a short training
+window") and then `season_length=1`, which changes the seasonal period, not the training window; on the
+LSTM and the transformer it shortened `input_size` to 12. Every one of these regressed. The fix above stops
+the explicit hint, but the fact statements still say "12 weeks", so the same mapping can recur until the
+families get a real window action (next section).
 
 ## Open decision: data-level actions for every family
 
