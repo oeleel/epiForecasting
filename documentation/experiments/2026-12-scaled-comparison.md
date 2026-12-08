@@ -29,8 +29,17 @@ ensembled), on 49 locations x 9 cutoffs.
 |---|---|---|---|
 | 24160235-24160237 | `tsci-default-0..2` | TSci default mode on the 15 series of the first comparison (5 states x 3 cutoffs, data sha256 `b56afa4a...`), for a direct before/after with the one-model run | `tsci_comparison/runs_default/` |
 | 24160385-24160396 | `tsci-scaled-0..11` | TSci default mode on the 441 series, `--shard i/12` | `tsci_comparison/runs_scaled_default/` |
-| 24160238 | `llm-8b` | `agent improve`, `xgboost_direct`, cutoff 2025-11-29, 52 locations, `qwen3:8b` on Ollama 0.40.21 | `agent_runs/` |
-| 24160239 | `llm-27b` | the same run with `qwen3.8:27b` (Q4) on Ollama 0.40.21 | `agent_runs/` |
+| 24160238 | `llm-8b` | first LLM comparison run, `qwen3:8b`. **Invalid**: died at iteration 5 with "model not found" (see the note below) | `agent_runs/20261208-225423-47b0` |
+| 24160239 | `llm-27b` | first LLM comparison run, `qwen3.8:27b` (Q4); completed (2 iterations, both regressions, no invalid JSON) but superseded by the paired rerun | `agent_runs/20261208-225552-9a65` |
+| 24160577 | `llmcmp-8b` | LLM comparison: `agent improve`, `xgboost_direct`, cutoffs 2025-11-29, 2025-12-27, 2026-01-24, 52 locations, `qwen3:8b` on Ollama 0.40.21, commit `ef4351f` (with the repeat guard) | `agent_runs/` |
+| 24160578 | `llmcmp-27b` | the same three runs with `qwen3.8:27b` (Q4) | `agent_runs/` |
+
+Note on 24160238: Ollama 0.40.21 was first given the 0.19.0 install's model folder through a symlink.
+Both 0.40 servers started at once on it, and when the 27b job's pull wrote the new `manifests-v2` layout,
+the 8b server stopped finding `qwen3:8b` (HTTP 404 at 17:58:30). The 0.19.0 servers of the TSci jobs read
+the old layout and were not affected (no failed series). Ollama 0.40.21 now has its own folder,
+`~/opt/ollama-0.40.21/models`, with both models pulled into it (job 24160512). After the TSci jobs end,
+remove `qwen3.8` and the `manifests-v2`/`metadata` folders from `~/opt/ollama/models`.
 
 All paths are under `/scratch/pfw5ty/epiForecasting/`. Each job log is `logs/<name>-<job id>.out` and
 starts with the node, GPU, LLM and commit.
