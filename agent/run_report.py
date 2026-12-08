@@ -25,8 +25,8 @@ Design notes
   about models, actions, metric deltas, and the recommendation. Summarizing what
   the forecast says about flu is a separate agent and deliberately out of scope
   (A. Adiga, meeting 2026-09-02).
-- **Carry-forward rows are flagged, not credited.** `skipped`, `no_op`, `stop`,
-  and `user_stop` iterations reuse the previous iteration's forecast and metrics
+- **Carry-forward rows are flagged, not credited.** `skipped`, `no_op`, `repeat`,
+  `stop`, and `user_stop` iterations reuse the previous iteration's forecast and metrics
   verbatim. Crediting them with a delta would invent an improvement that no
   retrain produced, so they get `delta_vs_prev=None`, `became_best=False`, and a
   marker in the table.
@@ -103,7 +103,7 @@ _log = logging.getLogger(__name__)
 
 # Statuses whose metrics are copied from the previous iteration rather than
 # produced by a retrain. They are reported, never credited.
-CARRY_FORWARD_STATUSES = frozenset({"stop", "user_stop", "skipped", "no_op"})
+CARRY_FORWARD_STATUSES = frozenset({"stop", "user_stop", "skipped", "no_op", "repeat"})
 
 # Below this fractional gain the recommendation says "marginal" rather than
 # "adopt". Mirrors the loop's own no_improvement_threshold default.
@@ -828,7 +828,7 @@ def _caveats(report: RunReport) -> list[str]:
     if carried:
         listed = ", ".join(str(i) for i in carried)
         out.append(
-            f"iterations {listed} are carry-forward rows (skipped / no-op / stop): their "
+            f"iterations {listed} are carry-forward rows (skipped / no-op / repeat / stop): their "
             "metrics duplicate the previous iteration and are excluded from attribution."
         )
 

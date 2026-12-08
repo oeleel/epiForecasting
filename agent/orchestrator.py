@@ -70,6 +70,22 @@ Knowledge bank at the proposal step (design unit 4, injection point B):
     behaves exactly as before the bank existed: no retrieval, no annotation,
     the prompt carries no known-facts section, and a `cited_entries` key the
     LLM emits anyway is dropped so stored actions keep the pre-bank shape.
+
+Repeat guard (observed 2026-11-19, `nf_lstm`):
+
+    qwen3:8b proposed `adjust_hyperparameter(input_size=12)` at iterations 1,
+    3 and 4 of one run. Each regressed and was reverted, so each retrain
+    started from the same config and repeated a known result; the history in
+    the prompt did not stop it. The run therefore keeps every action that was
+    applied and retrained, keyed by its signature (name + canonical params
+    JSON; rationale, expected effect and citations are ignored) and the
+    canonical JSON of the config it was applied to. When a proposal matches a
+    try from a config equal to the current one, Agent 2 is re-asked once with
+    a "## Already tried from this config" section appended to the same
+    prompt. A second repeat is recorded as `action_status="repeat"` without a
+    retrain and counts toward `regression_streak` like a "no change". A kept
+    action moves the config, so in practice only reverted tries match again.
+    `stop` is never retrained, so it can never be a repeat.
 """
 
 from __future__ import annotations
@@ -81,7 +97,7 @@ import shutil
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Protocol
+from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence, Tuple
 
 from agent.adapters.flu_forecast import FluForecastAdapter
 from agent.domain_adapter import DomainAdapter
@@ -138,6 +154,11 @@ SUPPORTED_BY_PARAMS_MISMATCH_KEY = "supported_by_params_mismatch"
 
 # Characters stripped from a cited id before matching it against the shown ids.
 _CITATION_BRACKETS = "[]"
+
+# Repeat guard: the section appended to the proposal prompt for the one
+# re-ask, and the status recorded when the re-ask repeats too.
+ALREADY_TRIED_HEADER = "## Already tried from this config"
+REPEAT_STATUS = "repeat"
 
 
 # ----------------------------------------------------------------------------
@@ -212,7 +233,7 @@ class IterationRecord:
     metrics: Dict[str, Any]
     diagnosis: Optional[Dict[str, Any]] = None
     action: Optional[Dict[str, Any]] = None
-    action_status: str = "n/a"  # baseline | applied | skipped | no_op | stop | user_stop
+    action_status: str = "n/a"  # baseline | applied | skipped | no_op | repeat | stop | user_stop
     target_value: Optional[float] = None
     elapsed_s: float = 0.0
     change_desc: Optional[str] = None  # adapter.apply_action's human-readable summary
@@ -246,6 +267,16 @@ class RunResult:
             "relative_pct": rel,
             "best_forecast_path": self.best_forecast_path,
         }
+
+
+@dataclass(frozen=True, slots=True)
+class _TriedAction:
+    """One action this run applied and retrained, and the config it started from."""
+    iteration: int
+    signature: Tuple[str, str]  # _action_signature: (name, canonical params JSON)
+    config_key: str  # _canonical_json of the config the action was applied to
+    target_value: Optional[float]
+    outcome: str  # e.g. "regression, reverted" / "improved, kept"
 
 
 # ----------------------------------------------------------------------------
@@ -304,6 +335,70 @@ def _improvement_pct(target_metric: str, current: float, baseline: float) -> flo
     if target_metric == "bias":
         return (abs(baseline) - abs(current)) / abs(baseline)
     return (baseline - current) / baseline
+
+
+def _canonical_json(value: Any) -> str:
+    """Key-order-independent JSON, so equal dicts compare equal as strings.
+
+    `default=str` matches how the run tracker serializes configs.
+    """
+    return json.dumps(value, sort_keys=True, default=str)
+
+
+def _action_signature(action: Dict[str, Any]) -> Tuple[str, str]:
+    """What makes two proposals the same action: name + canonical params.
+
+    Rationale, expected effect, citations and the bank annotations are prose
+    or bookkeeping, so two proposals that differ only there are one action.
+    """
+    return (action["name"], _canonical_json(action["params"]))
+
+
+def _signature_label(signature: Tuple[str, str]) -> str:
+    name, params = signature
+    return f"{name}({params})"
+
+
+def _tries_from(
+    config: Optional[Dict[str, Any]], tried: Sequence[_TriedAction],
+) -> List[_TriedAction]:
+    """Tries applied to a config equal to `config`, in iteration order."""
+    config_key = _canonical_json(config)
+    return [t for t in tried if t.config_key == config_key]
+
+
+def _tries_repeated_by(
+    action: Dict[str, Any], config: Optional[Dict[str, Any]], tried: Sequence[_TriedAction],
+) -> List[_TriedAction]:
+    """Tries of this exact action from a config equal to `config`; [] means not a repeat.
+
+    `stop` is never retrained, so it is never in `tried` and never a repeat.
+    """
+    signature = _action_signature(action)
+    return [t for t in _tries_from(config, tried) if t.signature == signature]
+
+
+def _format_try(attempt: _TriedAction, target_metric: str) -> str:
+    """`iter N: name({params}) -> metric=value, outcome`."""
+    value = "n/a" if attempt.target_value is None else f"{attempt.target_value:.3f}"
+    return (
+        f"iteration {attempt.iteration}: {_signature_label(attempt.signature)} "
+        f"-> {target_metric}={value}, {attempt.outcome}"
+    )
+
+
+def _already_tried_section(tries: Sequence[_TriedAction], target_metric: str) -> str:
+    """The block appended to the proposal prompt for the one re-ask after a repeat."""
+    listed = "\n".join(f"- {_format_try(t, target_metric)}" for t in tries)
+    return (
+        f"\n\n{ALREADY_TRIED_HEADER}\n"
+        "These actions were already applied to a config identical to the current one "
+        "and retrained:\n"
+        f"{listed}\n\n"
+        "Your proposal repeats one of them, and retraining it again gives the same "
+        "result. Choose a different action, or `stop`. "
+        "Output ONLY the JSON object - no prose, no fences."
+    )
 
 
 # ----------------------------------------------------------------------------
@@ -398,6 +493,7 @@ class Orchestrator:
             config["data"]["cutoff_date"] = cutoff_date
 
         iterations: List[IterationRecord] = []
+        tried: List[_TriedAction] = []  # every applied + retrained action (repeat guard)
         regression_streak = 0
         no_improvement_streak = 0
         stop_reason: str = "unknown"
@@ -454,8 +550,8 @@ class Orchestrator:
                 diagnosis = self._diagnose(iterations[best_idx])
                 self._print_diagnosis(diagnosis)
 
-                # ---- 2. propose --------------------------------------------
-                action = self._propose(diagnosis, iterations, config)
+                # ---- 2. propose (re-asks once on a repeat) -----------------
+                action = self._propose(diagnosis, iterations, config, tried=tried)
                 self._print_action(action)
 
                 # ---- 3. handle stop action --------------------------------
@@ -482,6 +578,38 @@ class Orchestrator:
                     )
                     stop_reason = "agent_stop"
                     break
+
+                # ---- 3b. repeat even after the re-ask: record, no retrain --
+                # Retraining a known (action, config) pair only reproduces its
+                # known result, so this is non-progress exactly like a "no
+                # change": it counts toward the regression streak. `config`
+                # already is the best-known config, so there is nothing to revert.
+                repeated = _tries_repeated_by(action, config, tried)
+                if repeated:
+                    regression_streak += 1
+                    no_improvement_streak = 0
+                    first_try = _format_try(repeated[0], self.target_metric)
+                    self._log(
+                        f"  repeat #{regression_streak} on {self.target_metric}: the re-ask "
+                        f"repeated a tried action too ({first_try}); skipping retrain"
+                    )
+                    record = IterationRecord(
+                        iteration=it, config=config,
+                        forecast_path=iterations[-1].forecast_path,
+                        metrics=iterations[-1].metrics,
+                        diagnosis=diagnosis, action=action,
+                        action_status=REPEAT_STATUS,
+                        target_value=iterations[-1].target_value,
+                    )
+                    iterations.append(record)
+                    self.tracker.log_iteration(
+                        run_id, it, metrics=record.metrics, diagnosis=diagnosis,
+                        action=action, config=config, forecast_path=record.forecast_path,
+                    )
+                    if regression_streak >= 2:
+                        stop_reason = "regressed_x2"
+                        break
+                    continue
 
                 # ---- 4. confirm (shadow mode) ------------------------------
                 decision = self.confirmer(it, action)
@@ -573,11 +701,21 @@ class Orchestrator:
                 # gap #2: they revert on regression, we used to commit anyway).
                 best_target = iterations[best_idx].target_value
                 cur_target = record.target_value
+                # Keyed on the config the action was applied to, read before
+                # the commit / revert below reassigns `config`.
+                signature = _action_signature(action)
+                applied_to = _canonical_json(config)
                 if cur_target is None or best_target is None:
                     self._log("  warning: target metric missing; cannot evaluate progress")
+                    tried.append(_TriedAction(
+                        it, signature, applied_to, cur_target, "not scored, reverted",
+                    ))
                     continue
 
                 if _is_better(self.target_metric, cur_target, best_target):
+                    tried.append(_TriedAction(
+                        it, signature, applied_to, cur_target, "improved, kept",
+                    ))
                     delta = _improvement_pct(self.target_metric, cur_target, best_target)
                     self._log(f"  improved by {delta*100:+.1f}% on {self.target_metric}")
                     regression_streak = 0
@@ -597,6 +735,9 @@ class Orchestrator:
                     # but is labelled honestly: a stub pipeline or a no-op
                     # action yields "no change", not a regression.
                     outcome = "no change" if cur_target == best_target else "regression"
+                    tried.append(_TriedAction(
+                        it, signature, applied_to, cur_target, f"{outcome}, reverted",
+                    ))
                     self._log(
                         f"  {outcome} #{regression_streak} on {self.target_metric} "
                         f"(best so far: iter {best_idx} = {best_target:.3f}); "
@@ -725,8 +866,17 @@ class Orchestrator:
     def _propose(
         self, diagnosis: Dict[str, Any], iterations: List[IterationRecord],
         current_config: Optional[Dict[str, Any]] = None,
+        *,
+        tried: Sequence[_TriedAction] = (),
     ) -> Dict[str, Any]:
-        """Call Agent 2 and return a validated action dict."""
+        """Call Agent 2 and return a validated action dict.
+
+        If the answer repeats a try from a config equal to `current_config`,
+        Agent 2 is re-asked once: the same prompt plus an "Already tried from
+        this config" section listing every try from that config. The re-ask is
+        validated and annotated like the first answer. Whether it repeats too
+        is for the caller to check and record.
+        """
         catalog = self.adapter.get_available_actions(current_config)
         history = [
             {
@@ -766,6 +916,24 @@ class Orchestrator:
             current_config=current_config,
             known_facts=known_facts,
         )
+        action = self._ask_for_action(prompt, catalog, retrieved)
+        repeated = _tries_repeated_by(action, current_config, tried)
+        if not repeated:
+            return action
+        self._log(
+            f"  ! Agent 2 repeated an action already tried from this config "
+            f"({_format_try(repeated[0], self.target_metric)}); re-asking once"
+        )
+        retry_prompt = prompt + _already_tried_section(
+            _tries_from(current_config, tried), self.target_metric,
+        )
+        return self._ask_for_action(retry_prompt, catalog, retrieved)
+
+    def _ask_for_action(
+        self, prompt: str, catalog: List[Dict[str, Any]],
+        retrieved: Optional[List[KnowledgeEntry]],
+    ) -> Dict[str, Any]:
+        """Invoke Agent 2 on `prompt`, validate (one repair attempt), annotate citations."""
         response = self.llm.invoke(prompt)
         try:
             obj = extract_json_from_response(response)

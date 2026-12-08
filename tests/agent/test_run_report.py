@@ -198,6 +198,28 @@ def test_carry_forward_iterations_are_flagged_not_credited():
     assert "carry-forward" in render_markdown(report)
 
 
+def test_repeat_iteration_is_carry_forward_not_a_retrain_duplicate():
+    """A loop "repeat" row copies the previous metrics; it must not read as a failed retrain."""
+    records = [
+        _rec(0, 100.0, status="baseline"),
+        _rec(1, 110.0, status="applied", metrics=_metrics(110.0)),
+        _rec(2, 110.0, status="repeat", metrics=_metrics(110.0)),
+    ]
+    result = RunResult(
+        run_id="r", iterations=records, best_iteration=0,
+        best_forecast_path="", stop_reason="regressed_x2", target_metric="wis",
+    )
+
+    report = build_report(result)
+
+    line = report.lines[2]
+    assert line.carry_forward is True
+    assert line.delta_vs_prev is None
+    md = render_markdown(report)
+    assert "| repeat (carry-forward) |" in md
+    assert "identical metrics" not in md
+
+
 def test_error_iteration_renders_without_crashing():
     records = [
         _rec(0, 100.0, status="baseline"),
