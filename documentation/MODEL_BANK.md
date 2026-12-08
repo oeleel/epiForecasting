@@ -142,21 +142,26 @@ exponential smoothing, because the library already searches their structure, and
 which has one penalty and one lag length. The loop has real choices to make only for XGBoost, random
 forest, LSTM and the transformer.
 
-Selection on the pinned split (Rivanna job 23167385, 2026-11-19: 9 stride-4 cutoffs, 52 locations, default
-parameters, no agent). AutoARIMA is absent because its run on 9 cutoffs takes hours.
+Selection on the pinned split (9 stride-4 cutoffs, 52 locations, default parameters, no agent). Rivanna job
+23167385 (2026-11-19, commit `d221359`) scored every family except AutoARIMA; job 23164608 (commit
+`8d4fe25`, finished 2026-11-19 20:22) scored the full list, AutoARIMA included, and reproduces the other rows
+exactly. Its output: `/scratch/pfw5ty/epiForecasting/model_selection/tsci_list_stride4.json`.
 
 | Family | WIS | Growth | Peak | Decline | Plateau | 90% coverage | Fit, s |
 |---|---|---|---|---|---|---|---|
 | `xgboost_direct` (incumbent) | 50.9 | 63.6 | 109.9 | 32.6 | 7.5 | 0.84 | 280 |
 | `nf_lstm` | 70.7 | 79.7 | 160.8 | 35.6 | 16.1 | 0.88 | 189 |
 | `sf_autoets` | 81.9 | 102.6 | 166.7 | 56.3 | 18.1 | 0.86 | 78 |
+| `sf_autoarima` | 84.2 | 96.6 | 188.2 | 37.8 | 20.7 | 0.84 | 23,660 |
 | `persistence` | 90.4 | 131.6 | 153.8 | 79.1 | 22.2 | 0.73 | 0.1 |
 | `mlf_random_forest` | 115.0 | 92.2 | 306.1 | 55.1 | 27.1 | 0.65 | 103 |
 | `mlf_linear` | 143.9 | 104.7 | 360.8 | 83.9 | 55.3 | 0.64 | 1.2 |
 | `nf_transformer` | 168.4 | 191.5 | 387.1 | 98.3 | 25.5 | 0.13 | 1321 |
 
 `mlf_random_forest`, `mlf_linear` and `nf_transformer` do not beat `persistence` at their defaults. The
-transformer's interval covers 13% of outcomes; 300 training steps on CPU are not enough for it.
+transformer's interval covers 13% of outcomes; 300 training steps on CPU are not enough for it. AutoARIMA
+lands between AutoETS and `persistence`, at about 300 times AutoETS's fit time (6.6 hours for 9 cutoffs on
+16 CPUs).
 
 First run of the loop on each family (Rivanna, 2026-11-19, cutoff 2025-11-29, `qwen3:8b`, up to 5
 iterations, WIS over 52 locations). These are in-sample numbers: the loop keeps the iteration that scores
@@ -172,6 +177,21 @@ best on the scored weeks, and the held-out check in
 | `mlf_random_forest` | 180.8 | 180.8 | none | two regressions |
 | `sf_autoarima` | 185.9 | 185.9 | none | two regressions |
 | `sf_autoets` | 206.0 | 206.0 | none | agent chose to stop |
+
+Jobs: 23164609 (commit `8d4fe25`: `mlf_linear`, `mlf_random_forest`, `sf_autoets`, `sf_autoarima`; its two
+neural runs died on the V100's missing torch kernels) and 23165526 (commit `71bfe22`, neural families on
+CPU). What the job logs show, beyond the scores (read 2026-12-08):
+
+- The LLM never proposed an action outside a family's catalog (no validation failures), but the
+  knowledge bank's "12-week window on takeoff" rule leaked into the nearest parameter: `season_length=12`
+  and then `season_length=1` on AutoETS and AutoARIMA (a seasonal period, not a window), and
+  `input_size=12` on the LSTM and the transformer. See `documentation/family-aware-actions-note.md`.
+- On `nf_lstm` the loop proposed `input_size=12` three times (iterations 1, 3, 4); it regressed each time.
+  The proposal prompt carries the history, but `qwen3:8b` repeated the failed action anyway.
+- `mlf_linear`'s `alpha` is inert. A local check at cutoff 2025-11-29 moved no forecast for `alpha` in
+  {0.1, 1} and at most 0.016 admissions for `alpha = 1000`, the top of the allowed range. The lag features
+  are raw counts, so the ridge penalty is negligible; the loop's two `alpha` proposals scored identically
+  to three decimals.
 
 The loop has the most to work with on `xgboost_direct`, the only family that honours every action
 (reweighting, feature toggles, window, floor). For the bank families it can only change the parameters in

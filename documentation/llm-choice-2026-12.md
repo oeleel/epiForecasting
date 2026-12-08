@@ -20,6 +20,19 @@ Ollama, which `scripts/slurm/llm.sbatch` already uses; vLLM belongs on the A100 
 This also retires the older plan in `.claude/CLAUDE.md` (Qwen 2.5 72B AWQ on vLLM): AWQ does not run on
 V100 in vLLM, and newer models are stronger at the same or smaller size.
 
+## Update after checking Rivanna (2026-12-08): the A100 node is not ours
+
+The `bii-gpu` A100 node (`udc-an26-1`, 8x A100) is held by a daily reservation, `bi_fox_dgx`, that runs
+08:00 to 07:59 every day for the `bii_dsc` accounts only, so `nssac_students` jobs never start there (a test
+`srun` was refused: "Required node not available"). The general `gpu` partition accepts our account, but
+`sbatch --test-only` estimates for a 2-hour, 1-GPU job were: A100 40 GB about 30 hours, RTX Pro 6000 96 GB 5
+days, B200 7 days, A6000 17 days, A40 26 days. The V100s on `bii-gpu` start at once.
+
+So the practical path is the V100 with Ollama, which the job template already uses. The recommendation
+below changes accordingly: test **Qwen3.8-27B (Q4, about 18 GB) under Ollama on one V100** first; if its
+attention kernels fail on the V100, fall back to **Qwen3-32B under Ollama (Q4)** or vLLM 0.19.1 in FP16 across
+4 V100s. Keep the A100 commands for a later, queued run.
+
 ## Candidates
 
 | Model | Size (total / active) | Licence, release | 1x V100 32 GB | 4x V100 | A100 |
