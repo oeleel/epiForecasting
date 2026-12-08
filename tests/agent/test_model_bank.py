@@ -408,11 +408,40 @@ def test_mlf_linear_forecasts_every_series_and_horizon():
     assert (pred["q05"] <= pred["q50"]).all() and (pred["q50"] <= pred["q95"]).all()
 
 
-def test_mlf_linear_ridge_penalty_changes_the_forecast():
+# A penalty that "acts" must move some median by at least this fraction of the mean OLS
+# median. Unscaled ridge at alpha 1000 moved it by 0.2% on this fixture; scaled, by 25%.
+MATERIAL_SHIFT_FRACTION = 0.10
+
+
+def test_mlf_linear_large_alpha_moves_the_forecast_materially():
     pytest.importorskip("mlforecast")
     ols = _fit_predict_family("mlf_linear", {"alpha": 0.0})
+
     ridge = _fit_predict_family("mlf_linear", {"alpha": 1000.0})
-    assert not np.allclose(ols["q50"].to_numpy(), ridge["q50"].to_numpy())
+
+    shift = np.abs(ridge["q50"].to_numpy() - ols["q50"].to_numpy()).max()
+    assert shift > MATERIAL_SHIFT_FRACTION * ols["q50"].mean()
+
+
+def test_mlf_linear_alpha_zero_is_unscaled_ols():
+    pytest.importorskip("sklearn")
+    from sklearn.linear_model import LinearRegression
+
+    regressor = resolve_family("mlf_linear")(params={"alpha": 0.0})._make_regressor()
+
+    assert type(regressor) is LinearRegression
+
+
+def test_mlf_linear_positive_alpha_standardizes_before_ridge():
+    pytest.importorskip("sklearn")
+    from sklearn.linear_model import Ridge
+    from sklearn.preprocessing import StandardScaler
+
+    regressor = resolve_family("mlf_linear")(params={"alpha": 5.0})._make_regressor()
+
+    steps = [step for _, step in regressor.steps]
+    assert [type(step) for step in steps] == [StandardScaler, Ridge]
+    assert steps[1].alpha == 5.0
 
 
 def test_mlf_random_forest_is_reproducible_from_its_params():

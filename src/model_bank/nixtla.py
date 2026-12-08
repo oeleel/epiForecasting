@@ -262,13 +262,19 @@ class MLForecastLightGBMModel(_MLForecastModel):
 @register
 class MLForecastLinearModel(_MLForecastModel):
     family = "mlf_linear"
-    description = "mlforecast linear regression on lag features (ridge when alpha > 0), conformal intervals"
+    description = (
+        "mlforecast linear regression on lag features (ridge on standardized lags when "
+        "alpha > 0), conformal intervals"
+    )
     model_name = "Linear"
 
     @classmethod
     def param_space(cls) -> dict[str, ParamSpec]:
         return {
-            "alpha": ParamSpec("alpha", "float", 0.0, 1000.0, description="Ridge penalty; 0 = ordinary least squares"),
+            "alpha": ParamSpec(
+                "alpha", "float", 0.0, 1000.0,
+                description="Ridge penalty on standardized lag features; 0 = ordinary least squares",
+            ),
             "max_lag": MAX_LAG_SPEC,
         }
 
@@ -278,11 +284,18 @@ class MLForecastLinearModel(_MLForecastModel):
 
     def _make_regressor(self) -> Any:
         from sklearn.linear_model import LinearRegression, Ridge
+        from sklearn.pipeline import make_pipeline
+        from sklearn.preprocessing import StandardScaler
 
         # Ridge(alpha=0) solves the same problem with a less stable solver, so use OLS there.
+        # OLS is scale-invariant, so it needs no scaler and its forecasts stay as before.
         if self.params["alpha"] == 0:
             return LinearRegression()
-        return Ridge(alpha=self.params["alpha"])
+        # The lags are raw admission counts (hundreds to thousands), so an unscaled penalty
+        # of at most 1000 is negligible next to the squared error: at cutoff 2025-11-29 it
+        # moved no forecast by more than 0.016 admissions. Standardizing first makes alpha
+        # act on a unit scale.
+        return make_pipeline(StandardScaler(), Ridge(alpha=self.params["alpha"]))
 
 
 @register

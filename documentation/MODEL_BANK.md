@@ -191,7 +191,9 @@ CPU). What the job logs show, beyond the scores (read 2026-12-08):
 - `mlf_linear`'s `alpha` is inert. A local check at cutoff 2025-11-29 moved no forecast for `alpha` in
   {0.1, 1} and at most 0.016 admissions for `alpha = 1000`, the top of the allowed range. The lag features
   are raw counts, so the ridge penalty is negligible; the loop's two `alpha` proposals scored identically
-  to three decimals.
+  to three decimals. Fixed 2026-12-08: for `alpha > 0` the lags are standardized before the ridge. At the
+  same cutoff `alpha = 1` now moves a median by up to 46 admissions and `alpha = 1000` by 54 on average
+  (mean median 398). `alpha = 0` is still plain least squares, so its forecasts are unchanged.
 
 The loop has the most to work with on `xgboost_direct`, the only family that honours every action
 (reweighting, feature toggles, window, floor). For the bank families it can only change the parameters in
