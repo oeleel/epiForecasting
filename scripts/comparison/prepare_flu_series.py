@@ -84,14 +84,27 @@ def main() -> None:
     parser.add_argument("--locations", nargs="+", required=True, help="FIPS codes, e.g. 51 06")
     parser.add_argument("--cutoffs", nargs="+", required=True, help="cutoff dates, YYYY-MM-DD")
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument(
+        "--skip-missing", action="store_true",
+        help="skip a (location, cutoff) whose window has a gap or a missing value, and list it in the "
+        "manifest, instead of stopping",
+    )
     args = parser.parse_args()
 
     data = pd.read_csv(DATA_CACHE, dtype={"location": str})
     args.out.mkdir(parents=True, exist_ok=True)
     files = []
+    skipped = []
     for location in args.locations:
         for cutoff_date in args.cutoffs:
-            series = build_series(data, location, cutoff_date)
+            try:
+                series = build_series(data, location, cutoff_date)
+            except ValueError as error:
+                if not args.skip_missing:
+                    raise
+                skipped.append({"location": location, "cutoff_date": cutoff_date, "reason": str(error)})
+                print(f"skip {location} {cutoff_date}: {error}")
+                continue
             path = args.out / f"{location}_{cutoff_date}.csv"
             series.to_csv(path, index=False)
             files.append(
@@ -108,9 +121,10 @@ def main() -> None:
         "data_sha256": hashlib.sha256(DATA_CACHE.read_bytes()).hexdigest(),
         "train_start_date": TRAIN_START_DATE,
         "files": files,
+        "skipped": skipped,
     }
     (args.out / "manifest.json").write_text(json.dumps(manifest, indent=2))
-    print(f"wrote {len(files)} series to {args.out}")
+    print(f"wrote {len(files)} series to {args.out}, skipped {len(skipped)}")
 
 
 if __name__ == "__main__":
