@@ -20,5 +20,7 @@ fi
 cd "$SLURM_SUBMIT_DIR"
 # Without this, xgboost and torch each start one thread per core of the whole node.
 export OMP_NUM_THREADS="$SLURM_CPUS_PER_TASK"
+# Python block-buffers stdout into a file, so the log would show the run only in late chunks.
+export PYTHONUNBUFFERED=1
 echo "job=$SLURM_JOB_ID node=$(hostname) cpus=$SLURM_CPUS_PER_TASK gpu=$(nvidia-smi --query-gpu=name --format=csv,noheader | paste -sd,) commit=$(git rev-parse --short HEAD)"
 exec "$@"

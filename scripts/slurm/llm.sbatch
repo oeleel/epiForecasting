@@ -69,6 +69,9 @@ export OPENAI_API_BASE="$LLM_BASE_URL"
 export OPENAI_BASE_URL="$LLM_BASE_URL"
 export OPENAI_API_KEY=ollama
 export OMP_NUM_THREADS="$SLURM_CPUS_PER_TASK"
+# Python block-buffers stdout into a file; unbuffered, the log shows each diagnosis and
+# proposal as the loop makes it.
+export PYTHONUNBUFFERED=1
 
 # The GPU is for the LLM server. The command runs on CPU unless COMMAND_USES_GPU=1: the
 # torch build in .venv (2.15, CUDA 13) has no kernels for the V100s that fill bii-gpu, and
