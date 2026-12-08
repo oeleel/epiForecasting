@@ -38,6 +38,7 @@ MODULES = [
     "tests.agent.test_gated_emphasis",
     "tests.agent.test_prepare_flu_series",
     "tests.agent.test_score_comparison",
+    "tests.agent.test_run_tsci_batch",
     "tests.agent.test_export_hindcast_tables",
     "tests.agent.test_oversampling",
     "tests.agent.test_phase_scheme",
