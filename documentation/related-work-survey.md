@@ -441,16 +441,33 @@ table.
 | DS-Agent (2402.17453), AutoMind (2506.10974) | ? | Yes. External case bank, curated expert base | General ML tasks; no forecasting-specific or phase-aware evaluation | Same as above: phase-aware WIS and a bank written for one model class and one disease |
 | EpiEvolve (2606.05513) | Partial. Adapts the context of a frozen LLM forecaster | Yes. Episodic and strategic memory, variant regimes | The LLM is the forecaster; no trained statistical model is refined | The LLM never forecasts. It tunes a trained model whose forecasts stay reproducible from a config |
 
-**Differentiation from TimeSeriesScientist.** TSci is a linear pipeline. Its four agents run once in a fixed
-order, the Forecaster picks hyperparameters by a single grid search on a validation split, and the run ends
-with a report; nothing in the system looks at the forecast error and decides what to change next. Its
-diagnostics are generic statistics of one series, and it scores a run with one pooled error. Our framework
-is a diagnostic loop. Each iteration evaluates the current forecasts by epidemic phase, horizon and location
-with signed bias, a first agent states where and how the model fails, a second agent proposes one
-constrained action and cites the knowledge-bank entries that support it, and the model is retrained and
-re-scored on the same window. The claim we can defend is therefore not "better accuracy on a benchmark" but
-"a loop that finds and corrects a named failure, such as under-prediction at the peak, and records why each
-change was made".
+**Differentiation from TimeSeriesScientist.** The two systems differ in three ways (updated 2026-12-08).
+
+- *Iterative loop against one pass.* TSci's four agents run once in a fixed order: the Forecaster picks
+  hyperparameters by a single grid search on a validation split, and the run ends with a report. Nothing
+  in the system reads the forecast error and decides what to change next. Our framework is a loop. Each
+  iteration evaluates the current forecasts, a first agent states where and how the model fails, a second
+  agent proposes one constrained action, and the model is retrained and re-scored on the same window. A
+  change that makes the score worse is reverted before the next proposal.
+- *Audit trail against a one-time account.* TSci's report documents the decisions of its single pass
+  (preprocessing, selected models, ensemble weights, selection rationale) and its test errors. Because it
+  makes no sequence of changes, it cannot link a change to the error it was meant to fix or to the effect
+  it had. Our run report records, for every iteration, the diagnosed failure, the action, the agent's
+  rationale and expected effect, the knowledge-bank entries it cited (checked against what was
+  retrieved), the measured change in WIS, and whether the change was kept or reverted.
+- *Phase-aware diagnosis against generic statistics.* TSci's diagnostics are generic statistics of one
+  series (trend, seasonality, stationarity), and it scores a run with one pooled error. Our evaluator
+  splits WIS, coverage and signed bias by epidemic phase, horizon and location, so a failure such as
+  under-prediction in the growth phase is named rather than averaged away.
+
+The claim we can defend is therefore not "better accuracy on a benchmark" but "a loop that finds and
+corrects a named failure and records why each change was made". The first comparison supports this
+framing: our loop's in-sample gain (-12.6% MAE) did not hold on the next cutoff, and neither framework
+showed a reliable held-out gain over 15 series
+(`documentation/experiments/2026-11-tsci-comparison-results.md`). Two limits apply to the comparison
+itself: TSci was run with one model rather than its default selection of 3 of 21, and our loop's action
+space is family-dependent (all seven actions on `xgboost_direct`, hyperparameters only on the other
+families; `documentation/family-aware-actions-note.md`).
 
 ## The gap this paper fills
 
