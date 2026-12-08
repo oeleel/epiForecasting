@@ -746,7 +746,11 @@ class Orchestrator:
         if self.knowledge_bank is not None:
             ctx = self._retrieval_context(diagnosis, current_config)
             retrieved, omitted = self._retrieve_for_proposal(ctx)
-            known_facts = format_known_facts_block(retrieved, omitted=omitted)
+            known_facts = format_known_facts_block(
+                retrieved,
+                omitted=omitted,
+                available_actions=frozenset(a["name"] for a in catalog),
+            )
             _log_module.debug("proposal known-facts block:\n%s", known_facts)
             self._log(
                 f"  knowledge: {len(retrieved)} fact(s) retrieved for phase={ctx.phase} "

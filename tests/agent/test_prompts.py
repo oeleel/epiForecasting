@@ -326,6 +326,17 @@ def test_format_known_facts_block_shows_id_tag_recommendation_and_omitted():
     assert len(lines) == 3
 
 
+def test_format_known_facts_block_marks_action_missing_from_catalog():
+    entry = fake_entry(
+        "window-v1", statement="Short window on takeoff.",
+        action="set_training_window", params={"weeks": 12},
+    )
+
+    block = format_known_facts_block([entry], available_actions=frozenset({"stop"}))
+
+    assert block.endswith(" -> needs set_training_window, not available for this model")
+
+
 def test_format_known_facts_block_empty_is_none_retrieved():
     assert format_known_facts_block([]) == NO_KNOWN_FACTS_TEXT
 
@@ -377,6 +388,7 @@ def test_validate_action_cited_entries_non_string_item_raises():
 
 
 ALL = [
+    test_format_known_facts_block_marks_action_missing_from_catalog,
     test_diagnosis_prompt_includes_required_phrases,
     test_extract_json_bare,
     test_extract_json_fenced,

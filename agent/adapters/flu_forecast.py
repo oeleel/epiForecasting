@@ -832,4 +832,7 @@ class FluForecastAdapter(DomainAdapter):
         ctx = RetrievalContext(model=family)
         facts = self.knowledge_bank.query(ctx)
         omitted = self.knowledge_bank.count_matching(ctx) - len(facts)
-        return model_context + render_known_facts(facts, omitted=omitted)
+        available = frozenset(a["name"] for a in self.get_available_actions(config))
+        return model_context + render_known_facts(
+            facts, omitted=omitted, available_actions=available
+        )

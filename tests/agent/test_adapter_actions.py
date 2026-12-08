@@ -511,6 +511,30 @@ def test_domain_context_describes_active_bank_family():
         assert "XGBoost-based" in legacy_ctx
         assert DEFAULT_HEADER in legacy_ctx and migrated in legacy_ctx
 
+
+def test_domain_context_marks_legacy_actions_unavailable_for_bank_family():
+    with tempfile.TemporaryDirectory() as tmp:
+        bank = KnowledgeBank.open(DEFAULT_CURATED_DIR, Path(tmp) / "knowledge.db")
+        a = FluForecastAdapter(knowledge_bank=bank)
+
+        ctx = a.get_domain_context(_bank_config("persistence"))
+
+        assert "-> try set_training_window" not in ctx
+        assert "-> try reweight_training_samples" not in ctx
+        assert "-> needs set_training_window, not available for this model" in ctx
+
+
+def test_domain_context_keeps_try_hints_for_xgboost():
+    with tempfile.TemporaryDirectory() as tmp:
+        bank = KnowledgeBank.open(DEFAULT_CURATED_DIR, Path(tmp) / "knowledge.db")
+        a = FluForecastAdapter(knowledge_bank=bank)
+
+        ctx = a.get_domain_context()
+
+        assert "-> try set_training_window(weeks=12)" in ctx
+        assert "not available for this model" not in ctx
+
+
 ALL = [
     test_catalog_has_seven_actions,
     test_apply_adjust_hyperparameter,
@@ -558,6 +582,8 @@ ALL = [
     test_knowledge_disabled_returns_model_paragraph_only_and_never_opens_bank,
     test_knowledge_enabled_rejects_non_bool,
     test_domain_context_describes_active_bank_family,
+    test_domain_context_marks_legacy_actions_unavailable_for_bank_family,
+    test_domain_context_keeps_try_hints_for_xgboost,
 ]
 
 

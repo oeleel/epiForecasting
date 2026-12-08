@@ -41,7 +41,7 @@ hallucination, so ids must be visible verbatim in the prompt.
 
 import json
 import re
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, FrozenSet, Iterable, List, Optional
 
 from agent.knowledge.render import render_entry_line
 from agent.knowledge.schema import KnowledgeEntry
@@ -603,15 +603,21 @@ NO_KNOWN_FACTS_TEXT = "(none retrieved)"
 _ENTRY_LINE_BULLET = "- "
 
 
-def format_known_facts_block(entries: Iterable[KnowledgeEntry], *, omitted: int = 0) -> str:
+def format_known_facts_block(
+    entries: Iterable[KnowledgeEntry],
+    *,
+    omitted: int = 0,
+    available_actions: Optional[FrozenSet[str]] = None,
+) -> str:
     """Render retrieved entries as `- [<id>] <shared entry line>` lines.
 
     Reuses `agent.knowledge.render.render_entry_line` for everything after the
     id so the proposal prompt and the adapter's KNOWN FACTS block describe an
     entry identically; only the id prefix is added here, because citing by id
     is what this prompt asks the LLM to do. `omitted` > 0 appends an explicit
-    count line, like `render_known_facts`. Returns `NO_KNOWN_FACTS_TEXT` when
-    there are no entries.
+    count line, like `render_known_facts`. `available_actions` (the active
+    model's catalog) marks a recommended action the model does not offer.
+    Returns `NO_KNOWN_FACTS_TEXT` when there are no entries.
     """
     if not isinstance(omitted, int) or isinstance(omitted, bool) or omitted < 0:
         raise ValueError(
@@ -619,7 +625,7 @@ def format_known_facts_block(entries: Iterable[KnowledgeEntry], *, omitted: int 
         )
     lines: List[str] = []
     for entry in entries:
-        rendered = render_entry_line(entry)
+        rendered = render_entry_line(entry, available_actions=available_actions)
         if not rendered.startswith(_ENTRY_LINE_BULLET):
             raise ValueError(
                 f"render_entry_line changed its bullet; expected {_ENTRY_LINE_BULLET!r} prefix, "

@@ -950,6 +950,31 @@ def test_render_curated_entry_with_recommendation_exact():
     )
 
 
+def _window_entry() -> KnowledgeEntry:
+    return _entry(
+        id="window-on-takeoff",
+        statement="In a sharp takeoff, fit on the last 12 weeks.",
+        payload={"recommendation": {"action": "set_training_window", "params": {"weeks": 12}}},
+    )
+
+
+def test_render_marks_recommendation_unavailable_for_the_model():
+    text = render_known_facts([_window_entry()], available_actions=frozenset({"stop"}))
+
+    assert text.splitlines()[1] == (
+        "- [C, high] In a sharp takeoff, fit on the last 12 weeks."
+        " -> needs set_training_window, not available for this model"
+    )
+
+
+def test_render_keeps_try_when_the_action_is_available():
+    available = frozenset({"set_training_window", "stop"})
+
+    text = render_known_facts([_window_entry()], available_actions=available)
+
+    assert text.endswith(" -> try set_training_window(weeks=12)")
+
+
 def test_render_derived_entry_hides_observation_count():
     entry = _entry(
         id="onset-dates",
