@@ -50,6 +50,12 @@ Data contract, both directions, uses the Nixtla long layout:
 `self.params` holds the validated params (defaults merged with the config's
 overrides). `self.quantile_levels` and `self.horizon` are set by the runner.
 
+Optional: if the model needs a long lookback (a 52-week lag, a network input
+window), override the classmethod `min_train_weeks(params, horizon)` so a
+training window never cuts below it. If its features look back past the rows
+it trains on, override `fit_window(history, window_start)` too; the default
+drops the rows before the window and calls `fit`.
+
 The framework validates every prediction frame at the seam
 (`validate_forecast_frame`): missing columns, NaN, negative values, bad
 horizons, or a missing series raise a `ModelBankError` naming the problem.
@@ -87,6 +93,10 @@ python -m agent list-models
   `adjust_hyperparameter` action is generated from your `param_space()`, so
   the LLM can only propose names and values you declared. Config edits land in
   `config["model"]["params"]`; the pipeline retrains through the same runner.
+  Every family also gets `set_training_window`: the runner fits on the last N
+  weeks before the cutoff (`config["data"]["train_window_weeks"]`, the same key
+  as the XGBoost path), and N may not go below the family's
+  `min_train_weeks(params, horizon)` (default 8 weeks).
 - **Evaluation and tracking**: the runner writes the repo-standard forecast CSV
   (`predicted_q05..q95`, `forecast`, `horizon`, `model_family`), so
   `summarize`, `history`, `status`, `compare`, and the SQLite run tracker work
@@ -196,8 +206,24 @@ CPU). What the job logs show, beyond the scores (read 2026-12-08):
   (mean median 398). `alpha = 0` is still plain least squares, so its forecasts are unchanged.
 
 The loop has the most to work with on `xgboost_direct`, the only family that honours every action
-(reweighting, feature toggles, window, floor). For the bank families it can only change the parameters in
-`param_space()`, and for the two auto-selected statistical models that is one number.
+(reweighting, feature toggles, window, floor). For the bank families it can change the parameters in
+`param_space()` and, since 2026-12-08, the training window (`set_training_window`). These runs predate the
+window, so for the two auto-selected statistical models they had one number to tune.
+
+The window's lower bound is each family's minimum at its current parameters (horizon 4, default
+parameters in brackets); the upper bound is 104 weeks for every family:
+
+| Family | Minimum weeks | Why |
+|---|---|---|
+| `persistence`, `xgboost_direct`, `nn_quantile` | 8 | the pipeline floor: four origin weeks for horizon 4. The two ensembles build features from the full history and fit only the rows in the window, as the XGBoost path does |
+| `seasonal_naive` | 51 + `residual_window_weeks` + 4 [81] | the residuals look back 51 weeks; at this length the fit equals the full-history fit, so the window changes nothing for this baseline |
+| `sf_autoarima`, `sf_autoets`, `sf_autotheta` | 2 x `season_length` [104], 8 when `season_length` = 1 | fewer than two seasons and statsforecast drops or overfits the season |
+| `mlf_lightgbm`, `mlf_linear`, `mlf_random_forest` | 52 + 4 x 4 + 4 = 72 | lag 52 is always a feature, and the conformal intervals hold out 4 windows of 4 weeks |
+| `nf_nhits`, `nf_lstm`, `nf_transformer` | `input_size` + 4 [30] | one training window per series with all four targets observed |
+
+At the default parameters only `persistence` and the two ensembles admit the lab's 12-week takeoff window.
+An LSTM reaches it at `input_size` 8; ARIMA and ETS only with `season_length` of 6 or less; the `mlf_*`
+families never, because lag 52 is fixed.
 
 TSci's released code offers 21 model names. Of the other 14, `RandomWalk` is our `persistence`, `Theta` is
 `sf_autotheta` and `LightGBM` is `mlf_lightgbm`; the rest (moving average, polynomial, ridge, lasso, elastic
@@ -212,7 +238,7 @@ src/model_bank/
   contract.py     ForecastModel, ParamSpec, validators, column names
   registry.py     @register, resolve_family(name | "pkg.mod:Class"), list_families
   data_bridge.py  CDC <-> long frame; prediction -> repo forecast CSV
-  runner.py       load_history, fit_predict, run_bank_model (pipeline entry)
+  runner.py       load_history, fit_predict, min_train_window_weeks, run_bank_model (pipeline entry)
   baselines.py    persistence, seasonal_naive
   legacy.py       xgboost_direct, nn_quantile
   nixtla.py       statsforecast / mlforecast / neuralforecast examples

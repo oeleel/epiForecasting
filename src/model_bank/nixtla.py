@@ -12,6 +12,8 @@ Each wrapper is deliberately minimal. Every one:
     - asks for prediction intervals at the levels implied by our quantile
       set and maps them to q05..q95 columns
     - lets the runner validate/repair the output
+    - declares `min_train_weeks`: the history its lookback needs, so a
+      training window (set_training_window) never cuts below it
 
 Quantile mapping: our levels [0.05, 0.25, 0.5, 0.75, 0.95] correspond to
 central prediction intervals of 90% (q05/q95) and 50% (q25/q75) plus the
@@ -27,12 +29,13 @@ failing the whole bank. Install with documentation/requirements-nixtla.txt.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import pandas as pd
 
 from src.model_bank.contract import (
+    DEFAULT_HORIZON,
     HORIZON_COL,
     ID_COL,
     TIME_COL,
@@ -54,6 +57,8 @@ __all__ = [
 
 WEEKLY_FREQ = "W-SAT"
 WEEKLY_SEASON_LENGTH = 52
+# Full seasons a seasonal statsforecast model needs before it can use its season.
+MIN_SEASONS_FOR_SEASONALITY = 2
 
 
 def _interval_levels(quantile_levels: Sequence[float]) -> list[int]:
@@ -106,6 +111,21 @@ class _StatsForecastModel(ForecastModel):
     """One statsforecast model per series; conformal or model-native intervals."""
 
     model_name: str = ""
+
+    @classmethod
+    def min_train_weeks(
+        cls, params: Mapping[str, Any], horizon: int = DEFAULT_HORIZON
+    ) -> int:
+        # Two full seasons. statsforecast does not refuse less, it loses the season:
+        # AutoTheta tests for seasonality only when n >= 2 * season_length, AutoARIMA
+        # skips the seasonal-difference test (D = 0) when n <= 2 * season_length, and
+        # AutoETS estimates each seasonal state from about one observation (season 52
+        # on 60 weeks fitted ETS(M,N,M)). A non-seasonal model keeps the default floor.
+        floor = super().min_train_weeks(params, horizon=horizon)
+        season_length = int(params["season_length"])
+        if season_length <= 1:
+            return floor
+        return max(floor, MIN_SEASONS_FOR_SEASONALITY * season_length)
 
     def _make_model(self) -> Any:
         raise NotImplementedError
@@ -194,12 +214,36 @@ class StatsForecastAutoThetaModel(_StatsForecastModel):
 SKLEARN_RANDOM_STATE = 0
 CONFORMAL_WINDOWS = 4
 MAX_LAG_SPEC = ParamSpec("max_lag", "int", 4, 52, description="Longest lag feature")
+# Training rows each series keeps in the earliest conformal window's fit. Four, as the
+# pipeline's floor keeps four origin weeks per location (src.pipeline.MIN_TRAIN_WINDOW_WEEKS).
+MLF_MIN_FIT_ROWS_PER_SERIES = 4
+
+
+def _mlforecast_lags(max_lag: int) -> list[int]:
+    """Lags 1..max_lag plus the 52-week seasonal lag, which is always a feature."""
+    lags = list(range(1, max_lag + 1))
+    if WEEKLY_SEASON_LENGTH not in lags:
+        lags.append(WEEKLY_SEASON_LENGTH)
+    return lags
 
 
 class _MLForecastModel(ForecastModel):
     """One global regressor on lag features (lags 1..max_lag plus 52); conformal intervals."""
 
     model_name: str = ""
+
+    @classmethod
+    def min_train_weeks(
+        cls, params: Mapping[str, Any], horizon: int = DEFAULT_HORIZON
+    ) -> int:
+        # mlforecast drops the rows whose lags are undefined, so a series yields
+        # max(lags) fewer training rows than weeks, and the conformal intervals hold out
+        # CONFORMAL_WINDOWS * horizon more weeks for their first cross-validation fit.
+        # Lag 52 is always on, so at horizon 4 this is 52 + 16 + 4 = 72 weeks whatever
+        # max_lag is; the library itself fails below 69 (one row left in that fit).
+        lookback = max(_mlforecast_lags(int(params["max_lag"])))
+        own = lookback + CONFORMAL_WINDOWS * horizon + MLF_MIN_FIT_ROWS_PER_SERIES
+        return max(super().min_train_weeks(params, horizon=horizon), own)
 
     def _make_regressor(self) -> Any:
         raise NotImplementedError
@@ -209,9 +253,7 @@ class _MLForecastModel(ForecastModel):
         from mlforecast.utils import PredictionIntervals
 
         hist = validate_history_frame(history)[[ID_COL, TIME_COL, "y"]]
-        lags = list(range(1, int(self.params["max_lag"]) + 1))
-        if WEEKLY_SEASON_LENGTH not in lags:
-            lags.append(WEEKLY_SEASON_LENGTH)
+        lags = _mlforecast_lags(int(self.params["max_lag"]))
         self._mlf = MLForecast(
             models={self.model_name: self._make_regressor()}, freq=WEEKLY_FREQ, lags=lags
         )
@@ -341,6 +383,18 @@ class _NeuralForecastModel(ForecastModel):
     """One global neuralforecast model trained with a multi-quantile loss."""
 
     model_name: str = ""
+
+    @classmethod
+    def min_train_weeks(
+        cls, params: Mapping[str, Any], horizon: int = DEFAULT_HORIZON
+    ) -> int:
+        # neuralforecast trains on windows of input_size + h weeks inside each series;
+        # this many weeks give each series one window whose h targets are all observed.
+        # (The library pads the end, so it accepts input_size + 1 weeks, but then every
+        # window has a single real target.) predict() reads the last input_size weeks of
+        # the fitted series, which this also keeps inside the training window.
+        own = int(params["input_size"]) + horizon
+        return max(super().min_train_weeks(params, horizon=horizon), own)
 
     def _model_class(self) -> Any:
         raise NotImplementedError

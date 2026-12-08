@@ -29,11 +29,13 @@ from src.model_bank import (
     validate_params,
 )
 from src.model_bank.legacy import XGBoostDirectModel, ensemble_forecast_to_long
-from src.model_bank.runner import fit_predict, load_history
+from src.model_bank.runner import fit_predict, load_history, min_train_window_weeks
 
 LEVELS = [0.05, 0.25, 0.5, 0.75, 0.95]
+QUANTILE_COLS = [quantile_column(q) for q in LEVELS]
 N_WEEKS = 160
 SERIES = ["06", "48", "US"]
+ECHO_FAMILY = "tests.agent.test_model_bank:WindowEchoModel"
 
 
 # ---- factories --------------------------------------------------------------
@@ -53,6 +55,11 @@ def _cdc_frame(n_weeks: int = N_WEEKS, series=SERIES, with_nan: bool = False) ->
     if with_nan:
         df.loc[df.index[5:8], "value"] = np.nan
     return df
+
+
+def _window_start(long: pd.DataFrame, weeks: int) -> pd.Timestamp:
+    """Exclusive start of a `weeks`-long fit window ending at the frame's last week."""
+    return long["ds"].max() - pd.Timedelta(7 * weeks, unit="D")
 
 
 def _prediction_frame(ids=SERIES, horizon: int = 4, center: float = 100.0) -> pd.DataFrame:
@@ -101,6 +108,39 @@ class ConstantModel(ForecastModel):
                     row[quantile_column(lvl)] = self.params["level"] + (lvl - 0.5) * spread
                 rows.append(row)
         return pd.DataFrame(rows)
+
+
+class WindowEchoModel(ForecastModel):
+    """Reports the weeks it was given: q05..q50 = weeks seen by fit, q75..q95 = by predict."""
+
+    family = "test_window_echo"
+    description = "Echoes how many weeks fit and predict received"
+
+    def fit(self, history):
+        self.fit_weeks = float(history["ds"].nunique())
+        self.is_fitted = True
+
+    def predict(self, history):
+        predict_weeks = float(history["ds"].nunique())
+        rows = []
+        for uid, s in history.groupby("unique_id"):
+            last = s["ds"].max()
+            for h in range(1, self.horizon + 1):
+                row = {"unique_id": uid, "ds": last + pd.Timedelta(7 * h, unit="D"), "horizon": h}
+                for lvl in self.quantile_levels:
+                    row[quantile_column(lvl)] = self.fit_weeks if lvl <= 0.5 else predict_weeks
+                rows.append(row)
+        return pd.DataFrame(rows)
+
+
+class _TrainingRecorderXGBoost(XGBoostDirectModel):
+    """xgboost_direct wrapper that keeps its training rows instead of training."""
+
+    def _build_ensemble(self):
+        return None
+
+    def _train_ensemble(self, ensemble, training):
+        self.training = training
 
 
 # ---- contract ---------------------------------------------------------------
@@ -331,8 +371,8 @@ def test_fit_predict_refuses_history_past_cutoff():
         fit_predict("persistence", None, hist, "2024-01-01")
 
 
-def test_run_pipeline_dispatches_bank_family():
-    """A non-legacy family in config routes through run_bank_model, not the XGBoost path.
+def _run_pipeline_on_synthetic(family: str, data_overrides: dict | None = None) -> pd.DataFrame:
+    """run_pipeline on the synthetic CDC frame; returns the forecast CSV it wrote.
 
     Plain tempfile + manual patch (no pytest fixtures) so the no-pytest
     runner in tests/agent/run_all.py can call this too.
@@ -354,18 +394,154 @@ def test_run_pipeline_dispatches_bank_family():
     runner.load_history = _patched
     try:
         cfg = get_default_config()
-        cfg["model"]["family"] = "persistence"
+        cfg["model"]["family"] = family
         cfg["data"]["cutoff_date"] = "2024-06-01"
+        cfg["data"].update(data_overrides or {})
         with tempfile.TemporaryDirectory() as tmp:
             out = run_pipeline(cfg, output_path=Path(tmp) / "f.csv")
-            df = pd.read_csv(out)
+            return pd.read_csv(out)
     finally:
         runner.load_history = original
+
+
+def test_run_pipeline_dispatches_bank_family():
+    """A non-legacy family in config routes through run_bank_model, not the XGBoost path."""
+    df = _run_pipeline_on_synthetic("persistence")
+
     assert (df["model_family"] == "persistence").all()
     assert len(df) == len(SERIES) * 4
 
 
-ALL = [fn for name, fn in sorted(globals().items()) if name.startswith("test_") and callable(fn)]
+# ---- training window (data.train_window_weeks) ------------------------------
+
+def test_min_train_weeks_default_is_the_pipeline_floor():
+    from src.pipeline import MIN_TRAIN_WINDOW_WEEKS
+
+    minimum = ConstantModel.min_train_weeks(ConstantModel.default_params())
+
+    assert minimum == MIN_TRAIN_WINDOW_WEEKS
+
+
+def test_min_train_weeks_seasonal_naive_spans_a_year_before_the_residual_window():
+    cls = resolve_family("seasonal_naive")
+
+    assert cls.min_train_weeks({"residual_window_weeks": 26}) == 51 + 26 + 4
+    assert cls.min_train_weeks({"residual_window_weeks": 8}) == 51 + 8 + 4
+
+
+def test_seasonal_naive_fit_at_its_minimum_equals_the_full_history_fit():
+    long = to_long(_cdc_frame())
+    windowed = resolve_family("seasonal_naive")()
+    full = resolve_family("seasonal_naive")()
+
+    windowed.fit_window(long, _window_start(long, 81))
+    full.fit(long)
+
+    assert np.array_equal(
+        windowed.predict(long)[QUANTILE_COLS].to_numpy(),
+        full.predict(long)[QUANTILE_COLS].to_numpy(),
+    )
+
+
+def test_seasonal_naive_fit_on_a_short_window_falls_back_to_persistence_residuals():
+    long = to_long(_cdc_frame())
+    windowed = resolve_family("seasonal_naive")()
+    full = resolve_family("seasonal_naive")()
+
+    windowed.fit_window(long, _window_start(long, 60))
+    full.fit(long)
+
+    assert not np.array_equal(
+        windowed.predict(long)[QUANTILE_COLS].to_numpy(),
+        full.predict(long)[QUANTILE_COLS].to_numpy(),
+    )
+
+
+def test_min_train_weeks_statsforecast_needs_two_seasons():
+    cls = resolve_family("sf_autoets")
+
+    assert cls.min_train_weeks({"season_length": 52}) == 104
+    assert cls.min_train_weeks({"season_length": 12}) == 24
+    assert cls.min_train_weeks({"season_length": 1}) == 8
+
+
+def test_min_train_weeks_mlforecast_covers_lag_52_and_the_conformal_windows():
+    cls = resolve_family("mlf_linear")
+
+    assert cls.min_train_weeks({"alpha": 0.0, "max_lag": 4}) == 52 + 4 * 4 + 4
+    assert cls.min_train_weeks({"alpha": 0.0, "max_lag": 52}) == 52 + 4 * 4 + 4
+    assert cls.min_train_weeks({"alpha": 0.0, "max_lag": 12}, horizon=2) == 52 + 4 * 2 + 4
+
+
+def test_min_train_weeks_neuralforecast_is_input_size_plus_horizon():
+    cls = resolve_family("nf_lstm")
+
+    assert cls.min_train_weeks({**cls.default_params(), "input_size": 26}) == 30
+    assert cls.min_train_weeks({**cls.default_params(), "input_size": 4}) == 8
+
+
+def test_min_train_window_weeks_merges_config_params_with_defaults():
+    assert min_train_window_weeks("nf_lstm", None) == 26 + 4
+    assert min_train_window_weeks("nf_lstm", {"input_size": 40}) == 40 + 4
+
+
+def test_fit_predict_window_fits_on_last_n_weeks_and_predicts_on_full_history():
+    hist = load_history("2024-06-01", cdc=_cdc_frame())
+
+    csv, _ = fit_predict(ECHO_FAMILY, None, hist, "2024-06-01", train_window_weeks=20)
+
+    assert (csv["predicted_q05"] == 20).all()
+    assert (csv["predicted_q95"] == hist["ds"].nunique()).all()
+
+
+def test_fit_predict_records_train_window_in_meta():
+    hist = load_history("2024-06-01", cdc=_cdc_frame())
+
+    _, windowed = fit_predict(ECHO_FAMILY, None, hist, "2024-06-01", train_window_weeks=20)
+    _, full = fit_predict(ECHO_FAMILY, None, hist, "2024-06-01")
+
+    assert windowed.train_window_weeks == 20
+    assert full.train_window_weeks is None
+
+
+def test_fit_predict_window_below_family_minimum_raises():
+    hist = load_history("2024-06-01", cdc=_cdc_frame())
+
+    with pytest.raises(ModelBankError) as e:
+        fit_predict("seasonal_naive", None, hist, "2024-06-01", train_window_weeks=60)
+
+    assert "data.train_window_weeks=60" in str(e.value)
+    assert "seasonal_naive minimum of 81 weeks" in str(e.value)
+
+
+def test_fit_predict_window_below_pipeline_floor_raises():
+    hist = load_history("2024-06-01", cdc=_cdc_frame())
+
+    with pytest.raises(ValueError) as e:
+        fit_predict(ECHO_FAMILY, None, hist, "2024-06-01", train_window_weeks=7)
+
+    assert "data.train_window_weeks=7 is below the minimum 8" in str(e.value)
+
+
+def test_run_pipeline_bank_family_fits_on_config_train_window():
+    df = _run_pipeline_on_synthetic(ECHO_FAMILY, {"train_window_weeks": 20})
+
+    assert (df["predicted_q05"] == 20).all()
+
+
+def test_legacy_wrapper_fit_window_keeps_lag_features_intact():
+    long = to_long(_cdc_frame())
+    window_start = _window_start(long, 12)
+    model = _TrainingRecorderXGBoost()
+
+    model.fit_window(long, window_start)
+
+    assert model.training["date"].min() > window_start
+    assert model.training["date"].nunique() == 12
+    assert (model.training["value_lag_52"] > 0).all()  # zero-filled had the history been cut
+
+
+ALL =[fn for name, fn in sorted(globals().items()) if name.startswith("test_") and callable(fn)]
 
 
 def main():
@@ -469,3 +645,60 @@ def test_nf_transformer_rejects_a_head_count_outside_its_choices():
     pytest.importorskip("neuralforecast")
     with pytest.raises(ModelBankError):
         resolve_family("nf_transformer")(params={"n_head": 3})
+
+
+# ---- training window on the Nixtla families: predict must not reach past it ------
+
+SF_NON_SEASONAL_PARAMS = {"season_length": 1}  # fast, and its minimum is the 8-week floor
+NF_LSTM_SMALL_PARAMS = {
+    "input_size": 8, "max_steps": 20, "encoder_hidden_size": 8, "encoder_n_layers": 1,
+}
+
+
+def test_sf_autoets_predict_reads_only_the_fitted_window():
+    pytest.importorskip("statsforecast")
+    long = to_long(_cdc_frame())
+    start = _window_start(long, 20)
+    model = resolve_family("sf_autoets")(params=SF_NON_SEASONAL_PARAMS)
+    model.fit_window(long, start)
+
+    from_full_history = model.predict(long)
+    from_window = model.predict(long[long["ds"] > start])
+
+    assert np.array_equal(from_full_history["q50"].to_numpy(), from_window["q50"].to_numpy())
+
+
+def test_sf_autoets_train_window_changes_the_forecast():
+    pytest.importorskip("statsforecast")
+    hist = load_history("2024-06-01", cdc=_cdc_frame())
+    full, _ = fit_predict("sf_autoets", SF_NON_SEASONAL_PARAMS, hist, "2024-06-01")
+
+    windowed, _ = fit_predict(
+        "sf_autoets", SF_NON_SEASONAL_PARAMS, hist, "2024-06-01", train_window_weeks=20
+    )
+
+    assert not np.allclose(full["predicted_q50"], windowed["predicted_q50"])
+
+
+def test_mlf_linear_fits_at_its_family_minimum():
+    pytest.importorskip("mlforecast")
+    long = to_long(_cdc_frame())
+    model = resolve_family("mlf_linear")()
+
+    model.fit_window(long, _window_start(long, min_train_window_weeks("mlf_linear")))
+
+    pred = validate_forecast_frame(model.predict(long), LEVELS, 4, SERIES)[0]
+    assert len(pred) == len(SERIES) * 4
+
+
+def test_nf_lstm_predict_reads_only_the_fitted_window():
+    pytest.importorskip("neuralforecast")
+    long = to_long(_cdc_frame())
+    start = _window_start(long, min_train_window_weeks("nf_lstm", NF_LSTM_SMALL_PARAMS))
+    model = resolve_family("nf_lstm")(params=NF_LSTM_SMALL_PARAMS)
+    model.fit_window(long, start)
+
+    from_full_history = model.predict(long)
+    from_window = model.predict(long[long["ds"] > start])
+
+    assert np.allclose(from_full_history["q50"], from_window["q50"])

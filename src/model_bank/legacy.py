@@ -107,6 +107,16 @@ class _FeatureEngineeredEnsemble(ForecastModel):
         return float(self.params.get("floor_pct", DEFAULT_FLOOR_PCT))
 
     def fit(self, history: pd.DataFrame) -> None:
+        self._fit_rows_after(history, window_start=None)
+
+    def fit_window(self, history: pd.DataFrame, window_start: pd.Timestamp) -> None:
+        # Features from the full history, training rows from the window: the rule
+        # src.pipeline applies for xgboost_direct. Slicing the history first would
+        # zero-fill the 52-week lag and yoy features in training while predict()
+        # computes them from the full history.
+        self._fit_rows_after(history, window_start)
+
+    def _fit_rows_after(self, history: pd.DataFrame, window_start: pd.Timestamp | None) -> None:
         from src.feature_engineering import FeatureEngineer
 
         hist = validate_history_frame(history)
@@ -118,6 +128,13 @@ class _FeatureEngineeredEnsemble(ForecastModel):
         cdc = from_long(hist)
         with contextlib.redirect_stdout(io.StringIO()):
             features = FeatureEngineer().create_all_features(cdc)
+            if window_start is not None:
+                features = features[features["date"] > window_start]
+                if features.empty:
+                    raise ModelBankError(
+                        f"{self.family}: no training rows after window start "
+                        f"{window_start.date()}"
+                    )
             self._ensemble = self._build_ensemble()
             self._train_ensemble(self._ensemble, features)
         self.is_fitted = True

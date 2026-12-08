@@ -2,17 +2,20 @@
 
 Todo item 3 of the week of 2026-11-23 asks whether the loop's recommendations fit each model family, for
 example whether it proposes XGBoost-only actions to an LSTM, and, if not, for a family-aware component.
-This note records what the code does today, one fix that has landed, and the larger decision that is
-still open.
+This note records what the code does today, one fix that has landed, and the larger decision (option 2
+of it is implemented; option 3 is open).
 
 ## What the loop can change, per family
 
 | Family | Actions offered to Agent 2 | Tunable values |
 |---|---|---|
-| `xgboost_direct` | all 7: `adjust_hyperparameter`, `reweight_training_samples`, `toggle_feature`, `adjust_floor_constraint`, `change_target_transform`, `set_training_window`, `stop` | XGBoost params, weights, feature groups, floor, transform, window |
-| `nf_lstm`, `nf_transformer` | `adjust_hyperparameter`, `stop` | 5 params each (`input_size`, `max_steps`, `learning_rate`, size, layers or heads) |
-| `mlf_random_forest`, `mlf_linear` | `adjust_hyperparameter`, `stop` | 4 and 2 params |
-| `sf_autoarima`, `sf_autoets` | `adjust_hyperparameter`, `stop` | `season_length` only |
+| `xgboost_direct` | all 7: `adjust_hyperparameter`, `reweight_training_samples`, `toggle_feature`, `adjust_floor_constraint`, `change_target_transform`, `set_training_window`, `stop` | XGBoost params, weights, feature groups, floor, transform, window (8 to 104 weeks) |
+| `nf_lstm`, `nf_transformer` | `adjust_hyperparameter`, `set_training_window`, `stop` | 5 params each (`input_size`, `max_steps`, `learning_rate`, size, layers or heads); window from `input_size` + 4 weeks |
+| `mlf_random_forest`, `mlf_linear` | `adjust_hyperparameter`, `set_training_window`, `stop` | 4 and 2 params; window from 72 weeks |
+| `sf_autoarima`, `sf_autoets` | `adjust_hyperparameter`, `set_training_window`, `stop` | `season_length`; window from 2 x `season_length` (104 at the default 52) |
+
+`set_training_window` on the bank families: option 2 below, implemented 2026-12-08 (commit
+`feat(model-bank): set_training_window for every family, with per-family minimums`).
 
 The catalog is already family-aware: `FluForecastAdapter.get_available_actions` builds it from each
 family's `param_space()`, and `apply_action` rejects anything else. An LSTM run cannot apply an
@@ -37,9 +40,11 @@ parameter: on AutoETS and AutoARIMA it set `season_length=12` ("the growth phase
 window") and then `season_length=1`, which changes the seasonal period, not the training window; on the
 LSTM and the transformer it shortened `input_size` to 12. Every one of these regressed. The fix above stops
 the explicit hint, but the fact statements still say "12 weeks", so the same mapping can recur until the
-families get a real window action (next section).
+families get a real window action (next section). They now have it, so bank-family prompts show
+`-> try set_training_window(weeks=12)` again. For families whose minimum is above 12 weeks, the validator
+rejects that exact value and the guardrail in the catalog names the minimum.
 
-## Open decision: data-level actions for every family
+## Data-level actions for every family (option 2 implemented 2026-12-08)
 
 The loop has real choices only on `xgboost_direct`. On the bank families it can change model parameters
 only; on ARIMA and ETS that is one number. This is the main reason the 2026-11-19 runs show -19.2% on
@@ -71,7 +76,22 @@ Recommendation: option 2. It gives every family the action the curated knowledge
 it stays model-agnostic (one slicing rule in the runner), and the per-family minimum keeps it from
 producing models that cannot train. Option 3 can follow if option 2 helps.
 
-This is a design choice for the advisor and Leo; nothing for option 2 or 3 is implemented.
+**Option 2 is implemented** (2026-12-08, commit `feat(model-bank): set_training_window for every
+family, with per-family minimums`); option 3 is still open. What the code does:
+
+- `ForecastModel.min_train_weeks(params, horizon)` declares each family's minimum; the adapter shows it
+  as the lower guardrail and rejects a smaller window, and rejects an `adjust_hyperparameter` that would
+  lift the minimum above a window already set. The runner (`src/model_bank/runner.py`) fits on the last
+  N weeks through `ForecastModel.fit_window` and refuses a window below the minimum.
+- `predict` does not undo the window: the statsforecast, mlforecast and neuralforecast wrappers forecast
+  from the state or series stored at fit time, so a window fitted on is the window forecast from
+  (checked per family; the runner docstring has the details).
+- The minimums are larger than this note assumed for two families. The `mlf_*` lag set always includes
+  lag 52, and the conformal intervals hold out 16 weeks, so their minimum is 72 weeks whatever `max_lag`
+  is: the 12-week takeoff rule cannot reach them. ARIMA and ETS at `season_length` 52 admit only the
+  104-week window. At default parameters the LSTM's minimum is 30 weeks (`input_size` 26 + 4).
+- The two in-repo ensembles (`xgboost_direct` as a bank wrapper, `nn_quantile`) keep their features
+  intact: they build features from the full history and fit only the rows in the window.
 
 ## Other parts of the prompt
 

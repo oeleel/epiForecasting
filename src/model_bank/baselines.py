@@ -16,10 +16,14 @@ quantiles to the point forecast. Simple, honest, and non-degenerate.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from typing import Any
+
 import numpy as np
 import pandas as pd
 
 from src.model_bank.contract import (
+    DEFAULT_HORIZON,
     HORIZON_COL,
     ID_COL,
     TARGET_COL,
@@ -115,6 +119,18 @@ class PersistenceModel(_EmpiricalResidualModel):
 class SeasonalNaiveModel(_EmpiricalResidualModel):
     family = "seasonal_naive"
     description = "Same week last year (52-week lag), falling back to persistence"
+
+    @classmethod
+    def min_train_weeks(
+        cls, params: Mapping[str, Any], horizon: int = DEFAULT_HORIZON
+    ) -> int:
+        # fit() scores the rule from origins in the trailing residual_window_weeks +
+        # horizon weeks, and the horizon-1 score looks back WEEKS_PER_YEAR - 1 weeks
+        # from its origin. With less history the earliest scores fall back to
+        # persistence, so the quantiles would describe another model than the seasonal
+        # point predict() returns. At this length the fit equals the full-history fit.
+        own = (WEEKS_PER_YEAR - 1) + int(params["residual_window_weeks"]) + horizon
+        return max(super().min_train_weeks(params, horizon=horizon), own)
 
     def _point(self, values: np.ndarray, horizon: int) -> float:
         lag = WEEKS_PER_YEAR - horizon

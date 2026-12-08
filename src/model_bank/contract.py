@@ -50,6 +50,14 @@ Design choices
 - Warm-start hooks (`get_state` / `set_state`) are optional. Families that
   support resuming from last week's weights set `supports_warm_start = True`;
   the warm-start research layer (roadmap workstream 4) keys off that flag.
+- Training window (`config["data"]["train_window_weeks"]`, the agent's
+  `set_training_window`): the runner calls `fit_window` instead of `fit`.
+  The default drops every row older than the window and calls `fit`, so the
+  model sees nothing older. `min_train_weeks(params, horizon)` is the fewest
+  weeks a family can fit with given params; the runner and the adapter
+  refuse a shorter window. A family with a long lookback (a 52-week lag, a
+  seasonal period, a network input window) overrides it; a family whose
+  features look back past its training rows overrides `fit_window` instead.
 - Quantile crossing is repaired by sorting, with a count returned to the
   caller, rather than raised: neural quantile nets cross slightly in practice
   and a hard failure would reject otherwise-valid in-house models.
@@ -58,7 +66,7 @@ Design choices
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, ClassVar, Literal
 
@@ -66,6 +74,7 @@ import numpy as np
 import pandas as pd
 
 __all__ = [
+    "DEFAULT_HORIZON",
     "DEFAULT_QUANTILE_LEVELS",
     "ID_COL",
     "TIME_COL",
@@ -91,6 +100,9 @@ HORIZON_COL = "horizon"
 
 # FluSight standard 5-quantile set; must match agent.phase_evaluator.QUANTILE_LEVELS.
 DEFAULT_QUANTILE_LEVELS: list[float] = [0.05, 0.25, 0.5, 0.75, 0.95]
+
+# FluSight forecasts 1-4 weeks ahead; must match src.config.FORECAST_HORIZON.
+DEFAULT_HORIZON = 4
 
 ParamKind = Literal["int", "float", "categorical", "bool"]
 
@@ -206,7 +218,7 @@ class ForecastModel(ABC):
         self,
         params: dict[str, Any] | None = None,
         quantile_levels: Sequence[float] | None = None,
-        horizon: int = 4,
+        horizon: int = DEFAULT_HORIZON,
     ) -> None:
         if not self.family:
             raise ModelBankError(f"{type(self).__name__} must set a non-empty `family`")
@@ -237,6 +249,22 @@ class ForecastModel(ABC):
         """Starting values for the tunable params (must satisfy param_space)."""
         return {}
 
+    @classmethod
+    def min_train_weeks(
+        cls, params: Mapping[str, Any], horizon: int = DEFAULT_HORIZON
+    ) -> int:
+        """Fewest weeks of each series' history this family can fit with `params`.
+
+        `params` is the full param dict (defaults merged with overrides). The
+        default is the legacy pipeline's floor, src.pipeline.MIN_TRAIN_WINDOW_WEEKS
+        (FORECAST_HORIZON + 4: four origin weeks for the longest horizon).
+        Overrides return at least this default. Imported lazily because
+        src.pipeline loads xgboost, and this module stays dependency-light.
+        """
+        from src.pipeline import MIN_TRAIN_WINDOW_WEEKS
+
+        return MIN_TRAIN_WINDOW_WEEKS
+
     # ---- what a family implements ----------------------------------------------
 
     @abstractmethod
@@ -246,6 +274,17 @@ class ForecastModel(ABC):
     @abstractmethod
     def predict(self, history: pd.DataFrame) -> pd.DataFrame:
         """Return a long-format quantile frame for horizons 1..self.horizon."""
+
+    def fit_window(self, history: pd.DataFrame, window_start: pd.Timestamp) -> None:
+        """Train on the weeks after `window_start` only (data.train_window_weeks).
+
+        Default: drop every row with ds <= window_start, then call `fit`, so
+        the model sees nothing older than the window. `predict` still gets
+        the full history. Override when the family computes features from
+        history older than the rows it trains on (lags, rolling sums), so the
+        features stay intact while the training rows shrink.
+        """
+        self.fit(history[history[TIME_COL] > window_start])
 
     # ---- optional warm-start hooks --------------------------------------------
 

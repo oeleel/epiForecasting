@@ -354,32 +354,111 @@ def test_set_training_window_missing_weeks_raises():
         assert "weeks" in str(e)
 
 
-def test_set_training_window_rejected_for_bank_family():
+def test_apply_set_training_window_bank_family_writes_weeks():
     a = _adapter()
     cfg = _bank_config("persistence")
-    try:
-        a.apply_action({"name": "set_training_window", "params": {"weeks": 12}}, cfg)
-        assert False, "expected rejection"
-    except ValueError as e:
-        assert "only available for the xgboost_direct family" in str(e)
+
+    new_cfg, desc = a.apply_action({"name": "set_training_window", "params": {"weeks": 12}}, cfg)
+
+    assert new_cfg["data"]["train_window_weeks"] == 12
+    assert cfg["data"]["train_window_weeks"] is None  # input unchanged
+    assert new_cfg["model"] == cfg["model"]
+    assert desc == "data.train_window_weeks = 12"
 
 
 # ---- model-bank families (family-aware catalog + generic hyperparameter action) ----
 
-def _bank_config(family: str = "persistence"):
+def _bank_config(family: str = "persistence", **model_params):
     cfg = get_default_config()
     cfg["model"]["family"] = family
+    cfg["model"]["params"] = dict(model_params)
     return cfg
 
 
-def test_catalog_for_bank_family_is_param_space_plus_stop():
+def test_catalog_for_bank_family_is_param_space_window_and_stop():
     a = _adapter()
     catalog = a.get_available_actions(_bank_config("persistence"))
     names = [x["name"] for x in catalog]
-    assert names == ["adjust_hyperparameter", "stop"]
+    assert names == ["adjust_hyperparameter", "set_training_window", "stop"]
     adjust = catalog[0]
     assert adjust["params_schema"]["name"]["enum"] == ["residual_window_weeks"]
     assert adjust["guardrails"]["residual_window_weeks"] == (8, 156)
+    window = catalog[1]
+    assert window["guardrails"]["weeks"] == (MIN_TRAIN_WINDOW_WEEKS, DEFAULT_MAX_TRAIN_WINDOW_WEEKS)
+    assert window["params_schema"] == {"weeks": {"type": "integer|null"}}
+    assert "12 weeks" in window["description"]
+    assert "persistence" in window["description"]
+
+
+def test_catalog_bank_window_guardrail_is_the_family_minimum_at_current_params():
+    a = _adapter()
+
+    default_catalog = a.get_available_actions(_bank_config("nf_lstm"))
+    wide_input_catalog = a.get_available_actions(_bank_config("nf_lstm", input_size=40))
+
+    default_window = next(x for x in default_catalog if x["name"] == "set_training_window")
+    wide_window = next(x for x in wide_input_catalog if x["name"] == "set_training_window")
+    assert default_window["guardrails"]["weeks"] == (26 + 4, DEFAULT_MAX_TRAIN_WINDOW_WEEKS)
+    assert wide_window["guardrails"]["weeks"] == (40 + 4, DEFAULT_MAX_TRAIN_WINDOW_WEEKS)
+
+
+def test_catalog_bank_family_omits_window_when_minimum_exceeds_maximum():
+    a = _adapter()
+    cfg = _bank_config("seasonal_naive", residual_window_weeks=60)  # minimum 51 + 60 + 4 = 115
+
+    names = [x["name"] for x in a.get_available_actions(cfg)]
+
+    assert names == ["adjust_hyperparameter", "stop"]
+
+
+def test_apply_set_training_window_bank_family_below_minimum_raises():
+    a = _adapter()
+    cfg = _bank_config("nf_lstm")  # input_size 26 -> minimum 30
+    try:
+        a.apply_action({"name": "set_training_window", "params": {"weeks": 12}}, cfg)
+        assert False, "expected rejection"
+    except ValueError as e:
+        assert "weeks=12 outside guardrail [30, 104]" in str(e)
+        assert "nf_lstm minimum" in str(e)
+
+
+def test_apply_set_training_window_bank_family_none_restores_all_rows():
+    a = _adapter()
+    cfg = _bank_config("nf_lstm")
+    cfg["data"]["train_window_weeks"] = 52
+
+    new_cfg, desc = a.apply_action({"name": "set_training_window", "params": {"weeks": None}}, cfg)
+
+    assert new_cfg["data"]["train_window_weeks"] is None
+    assert cfg["data"]["train_window_weeks"] == 52  # input unchanged
+    assert desc == "data.train_window_weeks: 52 -> None (all rows)"
+
+
+def test_apply_adjust_hyperparameter_bank_family_rejects_minimum_above_window():
+    a = _adapter()
+    cfg = _bank_config("nf_lstm")
+    cfg["data"]["train_window_weeks"] = 30
+    try:
+        a.apply_action(
+            {"name": "adjust_hyperparameter", "params": {"name": "input_size", "value": 40}}, cfg
+        )
+        assert False, "expected rejection"
+    except ValueError as e:
+        assert "with input_size=40 the nf_lstm minimum training window is 44 weeks" in str(e)
+        assert "data.train_window_weeks=30" in str(e)
+
+
+def test_apply_adjust_hyperparameter_bank_family_accepts_minimum_within_window():
+    a = _adapter()
+    cfg = _bank_config("nf_lstm")
+    cfg["data"]["train_window_weeks"] = 30
+
+    new_cfg, _ = a.apply_action(
+        {"name": "adjust_hyperparameter", "params": {"name": "input_size", "value": 20}}, cfg
+    )
+
+    assert new_cfg["model"]["params"] == {"input_size": 20}
+    assert new_cfg["data"]["train_window_weeks"] == 30
 
 
 def test_catalog_without_config_is_legacy_catalog():
@@ -519,9 +598,19 @@ def test_domain_context_marks_legacy_actions_unavailable_for_bank_family():
 
         ctx = a.get_domain_context(_bank_config("persistence"))
 
-        assert "-> try set_training_window" not in ctx
         assert "-> try reweight_training_samples" not in ctx
-        assert "-> needs set_training_window, not available for this model" in ctx
+        assert "-> needs reweight_training_samples, not available for this model" in ctx
+
+
+def test_domain_context_offers_training_window_to_bank_family():
+    with tempfile.TemporaryDirectory() as tmp:
+        bank = KnowledgeBank.open(DEFAULT_CURATED_DIR, Path(tmp) / "knowledge.db")
+        a = FluForecastAdapter(knowledge_bank=bank)
+
+        ctx = a.get_domain_context(_bank_config("persistence"))
+
+        assert "-> try set_training_window(weeks=12)" in ctx
+        assert "-> needs set_training_window" not in ctx
 
 
 def test_domain_context_keeps_try_hints_for_xgboost():
@@ -570,8 +659,14 @@ ALL = [
     test_set_training_window_non_numeric_string_raises,
     test_set_training_window_bool_raises,
     test_set_training_window_missing_weeks_raises,
-    test_set_training_window_rejected_for_bank_family,
-    test_catalog_for_bank_family_is_param_space_plus_stop,
+    test_apply_set_training_window_bank_family_writes_weeks,
+    test_catalog_for_bank_family_is_param_space_window_and_stop,
+    test_catalog_bank_window_guardrail_is_the_family_minimum_at_current_params,
+    test_catalog_bank_family_omits_window_when_minimum_exceeds_maximum,
+    test_apply_set_training_window_bank_family_below_minimum_raises,
+    test_apply_set_training_window_bank_family_none_restores_all_rows,
+    test_apply_adjust_hyperparameter_bank_family_rejects_minimum_above_window,
+    test_apply_adjust_hyperparameter_bank_family_accepts_minimum_within_window,
     test_catalog_without_config_is_legacy_catalog,
     test_apply_adjust_hyperparameter_bank_family_writes_model_params,
     test_apply_adjust_hyperparameter_bank_family_enforces_param_space,
@@ -583,6 +678,7 @@ ALL = [
     test_knowledge_enabled_rejects_non_bool,
     test_domain_context_describes_active_bank_family,
     test_domain_context_marks_legacy_actions_unavailable_for_bank_family,
+    test_domain_context_offers_training_window_to_bank_family,
     test_domain_context_keeps_try_hints_for_xgboost,
 ]
 

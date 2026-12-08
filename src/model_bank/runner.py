@@ -14,6 +14,38 @@ can call it in a rolling-origin loop and keep everything in memory.
 
 Invariant: `history` passed to a model contains only rows with ds <= cutoff.
 Leakage is prevented here, once, not in every model.
+
+Training window
+---------------
+`config["data"]["train_window_weeks"] = N` (the agent's `set_training_window`,
+the same key as the xgboost_direct path) fits the model on the last N weeks
+before the cutoff, rows with ds > cutoff - N weeks, through
+`ForecastModel.fit_window`. `predict` still receives the full history. N must
+be at least the family's `min_train_weeks(params, horizon)`, or
+ModelBankError names both; `min_train_window_weeks` gives the adapter the
+same number for its guardrail. The window is recorded in `FitPredictMeta`.
+
+A window acts only if `predict` does not reach back past it. Checked per
+family on 2026-12-08 (statsforecast 2.1.1, mlforecast 1.1.0, neuralforecast
+3.2.1) by fitting on a window and predicting with the full and the windowed
+history:
+- sf_* (statsforecast): predict() ignores its argument and forecasts from the
+  state fitted on the window. Same forecast either way; the window acts.
+- mlf_* (mlforecast): predict() ignores its argument; the recursive lags come
+  from the series stored at fit time, which is the window. The window acts.
+  Lag 52 is always a feature, so the minimum is 72 weeks at horizon 4.
+- nf_* (neuralforecast): predict() ignores its argument and reads the last
+  input_size weeks of the series stored at fit time; the minimum keeps them
+  inside the window. The window acts.
+- persistence: predict() uses the last value, inside any window. fit() only
+  reads the trailing residual_window_weeks + horizon weeks, so a window at
+  least that long (30 at defaults) changes nothing.
+- seasonal_naive: predict() reads the value 52 - h weeks back in the full
+  history. Its minimum (81 weeks at defaults) is the length at which fit()
+  equals the full-history fit, so a window changes nothing for this family.
+- xgboost_direct, nn_quantile (legacy.py): fit_window() builds features from
+  the full history and trains on the rows inside the window, as src.pipeline
+  does for xgboost_direct; predict() builds features from the full history.
 """
 
 from __future__ import annotations
@@ -21,7 +53,7 @@ from __future__ import annotations
 import contextlib
 import io
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -36,13 +68,21 @@ from src.model_bank.contract import (
     TIME_COL,
     ForecastModel,
     ModelBankError,
+    validate_params,
 )
 from src.model_bank.data_bridge import to_forecast_csv, to_long
 from src.model_bank.registry import resolve_family
 
-__all__ = ["FitPredictMeta", "fit_predict", "load_history", "run_bank_model"]
+__all__ = [
+    "FitPredictMeta",
+    "fit_predict",
+    "load_history",
+    "min_train_window_weeks",
+    "run_bank_model",
+]
 
 DEFAULT_OUTPUT_DIR = Path("outputs/agent_runs/_adhoc")
+WEEK = pd.Timedelta(7, unit="D")
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,6 +94,28 @@ class FitPredictMeta:
     fit_seconds: float
     predict_seconds: float
     n_quantile_crossings_repaired: int
+    #: data.train_window_weeks the model was fitted with; None = the full history.
+    train_window_weeks: int | None = None
+
+
+def min_train_window_weeks(
+    family: str,
+    params: Mapping[str, Any] | None = None,
+    horizon: int = repo_config.FORECAST_HORIZON,
+) -> int:
+    """Smallest admissible data.train_window_weeks for `family` with `params`.
+
+    `params` are config overrides; they are validated and merged with the
+    family defaults, as the model constructor does. `fit_predict` enforces
+    the same number, and the adapter shows it as the set_training_window
+    guardrail, so the two cannot disagree.
+    """
+    model_cls = resolve_family(family)
+    merged = {
+        **model_cls.default_params(),
+        **validate_params(dict(params or {}), model_cls.param_space(), model_cls.family),
+    }
+    return model_cls.min_train_weeks(merged, horizon=horizon)
 
 
 def load_history(
@@ -96,8 +158,13 @@ def fit_predict(
     cutoff_date: str,
     quantile_levels: Sequence[float] = DEFAULT_QUANTILE_LEVELS,
     horizon: int = repo_config.FORECAST_HORIZON,
+    train_window_weeks: int | None = None,
 ) -> tuple[pd.DataFrame, FitPredictMeta]:
-    """Instantiate `family`, fit on `history`, predict, and return the repo forecast CSV frame."""
+    """Instantiate `family`, fit on `history`, predict, and return the repo forecast CSV frame.
+
+    With `train_window_weeks` the model is fitted on the last N weeks before
+    the cutoff only (see the module docstring); `predict` gets all of `history`.
+    """
     if history[TIME_COL].max() > pd.to_datetime(cutoff_date):
         raise ModelBankError(
             f"history extends past cutoff {cutoff_date} "
@@ -107,9 +174,16 @@ def fit_predict(
     model: ForecastModel = model_cls(
         params=params, quantile_levels=quantile_levels, horizon=horizon
     )
+    window_start = (
+        None if train_window_weeks is None
+        else _train_window_start(model, train_window_weeks, cutoff_date)
+    )
 
     t0 = time.perf_counter()
-    model.fit(history)
+    if window_start is None:
+        model.fit(history)
+    else:
+        model.fit_window(history, window_start)
     t1 = time.perf_counter()
     prediction = model.predict(history)
     t2 = time.perf_counter()
@@ -127,6 +201,7 @@ def fit_predict(
         fit_seconds=t1 - t0,
         predict_seconds=t2 - t1,
         n_quantile_crossings_repaired=n_crossing,
+        train_window_weeks=train_window_weeks,
     )
     return csv_frame, meta
 
@@ -150,6 +225,7 @@ def run_bank_model(
     horizon = int(data_cfg.get("forecast_horizon", repo_config.FORECAST_HORIZON))
     train_start = data_cfg.get("train_start_date", repo_config.TRAIN_START_DATE)
     locations = data_cfg.get("locations")
+    train_window_weeks = data_cfg.get("train_window_weeks")
 
     quantiles_cfg = config.get("quantiles") or {}
     levels = list(quantiles_cfg.get("levels", DEFAULT_QUANTILE_LEVELS))
@@ -162,12 +238,38 @@ def run_bank_model(
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
     history = load_history(cutoff_date, train_start_date=train_start, locations=locations)
-    csv_frame, meta = fit_predict(family, params, history, cutoff_date, levels, horizon)
+    csv_frame, meta = fit_predict(
+        family, params, history, cutoff_date, levels, horizon,
+        train_window_weeks=train_window_weeks,
+    )
     if verbose:
+        window = (
+            "all weeks" if meta.train_window_weeks is None
+            else f"last {meta.train_window_weeks} weeks"
+        )
         print(
             f"[model_bank] {meta.family} @ {meta.cutoff_date}: {meta.n_series} series, "
-            f"fit {meta.fit_seconds:.1f}s, predict {meta.predict_seconds:.1f}s, "
+            f"fit on {window}, fit {meta.fit_seconds:.1f}s, predict {meta.predict_seconds:.1f}s, "
             f"{meta.n_quantile_crossings_repaired} quantile crossings repaired"
         )
     csv_frame.to_csv(output_path, index=False)
     return output_path
+
+
+def _train_window_start(model: ForecastModel, weeks: Any, cutoff_date: str) -> pd.Timestamp:
+    """Exclusive start of the fit window, after checking `weeks` against the family minimum.
+
+    The type check and the pipeline floor are src.pipeline's own validator, so
+    a bad value fails the same way on both paths. Imported lazily because
+    src.pipeline loads xgboost.
+    """
+    from src.pipeline import validate_train_window_weeks
+
+    weeks = validate_train_window_weeks(weeks)
+    minimum = model.min_train_weeks(model.params, horizon=model.horizon)
+    if weeks < minimum:
+        raise ModelBankError(
+            f"data.train_window_weeks={weeks} is below the {model.family} minimum of "
+            f"{minimum} weeks for params {model.params} at horizon {model.horizon}"
+        )
+    return pd.to_datetime(cutoff_date) - weeks * WEEK

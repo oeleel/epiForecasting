@@ -34,7 +34,15 @@ LEGACY_MODEL_FAMILY = "xgboost_direct"
 # "lull" window the lab pairs with 52 (meetings 09-03/09-09/09-24). The
 # lower bound is src.pipeline.MIN_TRAIN_WINDOW_WEEKS (FORECAST_HORIZON + 4),
 # read from the pipeline so the catalog and the pipeline can never disagree.
+# Bank families share the upper bound; their lower bound is the family's
+# minimum at its current params (src.model_bank.runner.min_train_window_weeks).
 DEFAULT_MAX_TRAIN_WINDOW_WEEKS = 104
+
+# The lab's window rule, shared by the legacy and the bank-family descriptions.
+_TRAINING_WINDOW_RULE = (
+    "Rule: ~12 weeks on a sharp takeoff (rely less on seasonality, stay agile); 52 or 104 weeks "
+    "in a lull (draw on seasonal history). weeks=null restores the default of training on all rows."
+)
 
 
 @functools.lru_cache(maxsize=1)
@@ -398,10 +406,7 @@ class FluForecastAdapter(DomainAdapter):
             "description": (
                 "Restrict training to the last N weeks of ROWS per location, applied "
                 "after feature engineering so lag/rolling/yoy features stay intact "
-                "(they still look back over the full history). Rule: ~12 weeks on a "
-                "sharp takeoff (rely less on seasonality, stay agile); 52 or 104 weeks "
-                "in a lull (draw on seasonal history). weeks=null restores the default "
-                "of training on all rows."
+                "(they still look back over the full history). " + _TRAINING_WINDOW_RULE
             ),
             "params_schema": {
                 "weeks": {"type": "integer|null"},
@@ -441,8 +446,11 @@ class FluForecastAdapter(DomainAdapter):
         above. For any model-bank family the catalog is generated from the
         family's `param_space()`: one `adjust_hyperparameter` action whose
         allowed names and guardrails are exactly what the model declared,
-        plus `stop`. The pipeline-specific actions (feature toggles,
-        reweighting, floor, target transform) only apply to the legacy path.
+        then `set_training_window` with the family's minimum at its current
+        params as the lower guardrail (left out when that minimum exceeds
+        DEFAULT_MAX_TRAIN_WINDOW_WEEKS), then `stop`. The pipeline-specific
+        actions (feature toggles, reweighting, floor, target transform) only
+        apply to the legacy path.
         """
         family = self.model_family_of(config)
         if family == LEGACY_MODEL_FAMILY:
@@ -475,8 +483,46 @@ class FluForecastAdapter(DomainAdapter):
                 },
                 "guardrails": guardrails,
             })
+        lo, hi = self._bank_training_window_guardrail(family, config)
+        if lo <= hi:
+            legacy_window = next(
+                a for a in self.ACTION_CATALOG if a["name"] == "set_training_window"
+            )
+            catalog.append({
+                "name": "set_training_window",
+                "description": (
+                    f"Fit the active {family} model on only the last N weeks of each "
+                    "location's data before the cutoff; forecasts still start at the cutoff. "
+                    "The lower guardrail is this model's minimum at its current "
+                    "hyperparameters: the history its lookback needs. " + _TRAINING_WINDOW_RULE
+                ),
+                "params_schema": dict(legacy_window["params_schema"]),
+                "guardrails": {"weeks": (lo, hi)},
+            })
         catalog.append(next(a for a in self.ACTION_CATALOG if a["name"] == "stop"))
         return catalog
+
+    @classmethod
+    def _bank_training_window_guardrail(
+        cls, family: str, config: Optional[Dict[str, Any]],
+        model_params: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[int, int]:
+        """(min, max) `weeks` for a bank family; min is the family's own minimum.
+
+        `model_params` defaults to the config's model.params; pass the params an
+        action is about to write to check them instead.
+        """
+        from src.config import FORECAST_HORIZON
+        from src.model_bank.runner import min_train_window_weeks
+
+        cfg = config or {}
+        if model_params is None:
+            model_params = (cfg.get("model") or {}).get("params") or {}
+        horizon = int((cfg.get("data") or {}).get("forecast_horizon", FORECAST_HORIZON))
+        return (
+            min_train_window_weeks(family, model_params, horizon=horizon),
+            DEFAULT_MAX_TRAIN_WINDOW_WEEKS,
+        )
 
     @staticmethod
     def _resolve_catalog_entry(entry: Dict[str, Any]) -> Dict[str, Any]:
@@ -643,23 +689,41 @@ class FluForecastAdapter(DomainAdapter):
             return new_cfg, f"target.mode: {old} -> {t}"
 
         if name == "set_training_window":
-            self._require_keys(params, ["weeks"])
-            if params["weeks"] is None:
-                old = get_config_value(config, "data.train_window_weeks")
-                new_cfg = set_config_value(config, "data.train_window_weeks", None)
-                return new_cfg, f"data.train_window_weeks: {old} -> None (all rows)"
-            weeks = self._coerce_weeks(params["weeks"])
-            lo, hi = training_window_guardrail()
-            if not (lo <= weeks <= hi):
-                raise ValueError(
-                    f"set_training_window: weeks={weeks} outside guardrail [{lo}, {hi}] "
-                    f"(minimum {lo} = FORECAST_HORIZON + 4, maximum {hi} = 2 seasons)"
-                )
-            new_cfg = set_config_value(config, "data.train_window_weeks", weeks)
-            return new_cfg, f"data.train_window_weeks = {weeks}"
+            return self._apply_training_window(
+                params, config, training_window_guardrail(), "FORECAST_HORIZON + 4"
+            )
 
         # Defensive - should be unreachable due to catalog check above
         raise ValueError(f"Unhandled action: {name}")
+
+    def _apply_training_window(
+        self,
+        params: Dict[str, Any],
+        config: Dict[str, Any],
+        guardrail: Tuple[int, int],
+        minimum_reason: str,
+    ) -> Tuple[Dict[str, Any], str]:
+        """set_training_window for any family: write data.train_window_weeks.
+
+        `guardrail` is the family's (min, max) and `minimum_reason` names where
+        the min comes from, for the rejection message.
+        """
+        from src.config import get_config_value, set_config_value
+
+        self._require_keys(params, ["weeks"])
+        if params["weeks"] is None:
+            old = get_config_value(config, "data.train_window_weeks")
+            new_cfg = set_config_value(config, "data.train_window_weeks", None)
+            return new_cfg, f"data.train_window_weeks: {old} -> None (all rows)"
+        weeks = self._coerce_weeks(params["weeks"])
+        lo, hi = guardrail
+        if not (lo <= weeks <= hi):
+            raise ValueError(
+                f"set_training_window: weeks={weeks} outside guardrail [{lo}, {hi}] "
+                f"(minimum {lo} = {minimum_reason}, maximum {hi} = 2 seasons)"
+            )
+        new_cfg = set_config_value(config, "data.train_window_weeks", weeks)
+        return new_cfg, f"data.train_window_weeks = {weeks}"
 
     def _apply_bank_action(
         self,
@@ -668,15 +732,26 @@ class FluForecastAdapter(DomainAdapter):
         config: Dict[str, Any],
         family: str,
     ) -> Tuple[Dict[str, Any], str]:
-        """apply_action for model-bank families: only param edits are meaningful."""
+        """apply_action for model-bank families: param edits and the training window.
+
+        The window and the params constrain each other: a window must be at
+        least the family's minimum at the current params, and a param edit
+        must not raise that minimum above a window that is already set.
+        """
         from src.config import get_config_value, set_config_value
         from src.model_bank.contract import ModelBankError
         from src.model_bank.registry import resolve_family
 
+        if name == "set_training_window":
+            return self._apply_training_window(
+                params, config, self._bank_training_window_guardrail(family, config),
+                f"the {family} minimum at its current params",
+            )
         if name != "adjust_hyperparameter":
             raise ValueError(
                 f"action {name!r} is only available for the {LEGACY_MODEL_FAMILY} family; "
-                f"active family {family!r} supports: adjust_hyperparameter, stop"
+                f"active family {family!r} supports: adjust_hyperparameter, "
+                f"set_training_window, stop"
             )
         self._require_keys(params, ["name", "value"])
         space = resolve_family(family).param_space()
@@ -693,6 +768,16 @@ class FluForecastAdapter(DomainAdapter):
         model_params = dict(get_config_value(config, "model.params") or {})
         old = model_params.get(hp_name, "<default>")
         model_params[hp_name] = hp_value
+        window = (config.get("data") or {}).get("train_window_weeks")
+        if window is not None:
+            new_min, _ = self._bank_training_window_guardrail(family, config, model_params)
+            if new_min > window:
+                raise ValueError(
+                    f"adjust_hyperparameter: with {hp_name}={hp_value} the {family} minimum "
+                    f"training window is {new_min} weeks, above the current "
+                    f"data.train_window_weeks={window}; widen the window with "
+                    f"set_training_window first or choose another value"
+                )
         new_cfg = set_config_value(config, "model.params", model_params)
         return new_cfg, f"model.params.{hp_name}: {old} -> {hp_value}"
 
