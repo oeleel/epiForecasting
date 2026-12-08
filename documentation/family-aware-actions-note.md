@@ -1,0 +1,77 @@
+# Family-aware actions: design note (2026-12-08)
+
+Todo item 3 of the week of 2026-11-23 asks whether the loop's recommendations fit each model family, for
+example whether it proposes XGBoost-only actions to an LSTM, and, if not, for a family-aware component.
+This note records what the code does today, one fix that has landed, and the larger decision that is
+still open.
+
+## What the loop can change, per family
+
+| Family | Actions offered to Agent 2 | Tunable values |
+|---|---|---|
+| `xgboost_direct` | all 7: `adjust_hyperparameter`, `reweight_training_samples`, `toggle_feature`, `adjust_floor_constraint`, `change_target_transform`, `set_training_window`, `stop` | XGBoost params, weights, feature groups, floor, transform, window |
+| `nf_lstm`, `nf_transformer` | `adjust_hyperparameter`, `stop` | 5 params each (`input_size`, `max_steps`, `learning_rate`, size, layers or heads) |
+| `mlf_random_forest`, `mlf_linear` | `adjust_hyperparameter`, `stop` | 4 and 2 params |
+| `sf_autoarima`, `sf_autoets` | `adjust_hyperparameter`, `stop` | `season_length` only |
+
+The catalog is already family-aware: `FluForecastAdapter.get_available_actions` builds it from each
+family's `param_space()`, and `apply_action` rejects anything else. An LSTM run cannot apply an
+XGBoost-only action.
+
+## The mismatch that was found and fixed
+
+The prompt text was not family-aware. Each bank-family run received curated knowledge-bank hints such
+as `-> try set_training_window(weeks=12)` and `-> try reweight_training_samples(...)`: four high-confidence
+entries in total, in both the Analyst's domain context and the Engineer's KNOWN FACTS block. Those
+actions are not in a bank family's catalog, so following the hint gives a proposal that fails
+validation; the loop then spends its single repair attempt, or ends the iteration with an error.
+
+Fix (commit `8f65f9f`): a fact whose recommended action is missing from the active catalog now renders
+as `-> needs set_training_window, not available for this model`. The fact stays visible, because the
+statement itself is still true, but it no longer points at an action the model cannot take. XGBoost
+prompts are byte-identical to before (checked by diffing the rendered domain context).
+
+Not yet checked: whether the 2026-11-19 bank-family runs actually hit this. Their logs and run reports
+are on Rivanna under `/scratch/pfw5ty/epiForecasting/`; a line `Agent 2 output didn't validate` in a job
+log would confirm it. This needs the VPN.
+
+## Open decision: data-level actions for every family
+
+The loop has real choices only on `xgboost_direct`. On the bank families it can change model parameters
+only; on ARIMA and ETS that is one number. This is the main reason the 2026-11-19 runs show -19.2% on
+XGBoost and between none and -3.8% elsewhere. It weakens the paper's claim that the framework works on
+more than XGBoost.
+
+Three of the actions are data operations, not XGBoost operations, so in principle they apply to any
+model:
+
+| Action | Bank families it could reach | Constraint |
+|---|---|---|
+| `set_training_window` | all: the runner slices each series' history before `fit`, and `predict` still gets the full history | Per-family minimum: an LSTM needs about `input_size` + 4 weeks to form one training window; ETS or ARIMA with `season_length = 52` needs two seasons, or it loses seasonality |
+| `reweight_training_samples` | `mlf_*` and `nf_*`: mlforecast 1.1.0 passes `weight_col` to the model as `sample_weight`; neuralforecast 3.2.1 reads a `sample_weight` column | statsforecast 2.1.1 takes no per-row weights, so not ARIMA or ETS |
+| oversampling a phase | `mlf_*` (duplicate rows); `nf_*` would need window sampling | no adapter action exists yet for any family |
+
+Options:
+
+1. **Keep bank families on hyperparameters only.** No work. The comparison then states that the loop's
+   action space is family-dependent, and the non-XGBoost results stay near zero.
+2. **Extend `set_training_window` to every bank family**, with a minimum that each family declares
+   (`ForecastModel.min_train_weeks()`, defaulting to the current pipeline minimum). About one runner
+   change, one contract method and tests. Every family, ARIMA and ETS included, then gets a knob that the
+   lab's own rules (12 weeks on takeoff, 52 or 104 in a lull) already describe.
+3. **Option 2 plus reweighting for the `mlf_*` and `nf_*` families** through each library's weight column.
+   More work, four families; the runner would have to build the weight column from the phase labels the
+   XGBoost path already computes.
+
+Recommendation: option 2. It gives every family the action the curated knowledge talks about most,
+it stays model-agnostic (one slicing rule in the runner), and the per-family minimum keeps it from
+producing models that cannot train. Option 3 can follow if option 2 helps.
+
+This is a design choice for the advisor and Leo; nothing for option 2 or 3 is implemented.
+
+## Other parts of the prompt
+
+- **Metrics**: every family is scored by the same evaluator (WIS, coverage, bias by phase, horizon and
+  location), so the metric tables need no per-family formatting.
+- **Domain context**: bank families get their own paragraph (family description plus the parameter table
+  with current values and bounds); the XGBoost paragraph is used only for `xgboost_direct`.
