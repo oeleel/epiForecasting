@@ -18,6 +18,16 @@ Output mimics the layouts ``score_comparison.py`` already reads, so scoring is u
     # TSci's env (it calls TSci's own model function)
     <tsci>/.venv/bin/python scripts/comparison/heldout_rescore.py tsci --tsci-root <tsci> \\
         --tsci-runs <runs> --series <series at the next cutoffs> --out <out>
+
+Two kinds of TSci run are handled. A one-model run (2026-11, ``--models XGBoost``) has a
+``baseline.json``; its tuned hyperparameters are refitted at the next cutoff. A default-mode
+run (2026-12) has none: TSci selected several models, tuned each, and combined them with a
+weighted average whose weights an LLM chose. Its configuration is the selected models, their
+hyperparameters and those weights; all three are carried to the next cutoff. TSci stores the
+weights' model names but not their values, so ``recover_ensemble_weights`` solves for them from
+the stored individual and ensemble forecasts (exact: H horizons, M <= H models). The default-
+mode baseline is TSci's XGBoost at library defaults (``TSCI_BASELINE_MODEL``), the same no-LLM
+reference as the one-model study.
 """
 
 from __future__ import annotations
@@ -33,6 +43,10 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CUTOFF_STRIDE_WEEKS = 4
 DATE_FORMAT = "%Y-%m-%d"
+# TSci's no-LLM reference for a default-mode run: this model at its library defaults.
+TSCI_BASELINE_MODEL = "XGBoost"
+# Recovered ensemble weights must reproduce TSci's stored ensemble to this relative error.
+ENSEMBLE_RESIDUAL_TOLERANCE = 1e-6
 
 
 def next_cutoff(cutoff_date: str, stride_weeks: int = CUTOFF_STRIDE_WEEKS) -> str:
@@ -77,6 +91,48 @@ def rescore_ours(runs_dir: Path, run_ids: list[str], out: Path) -> None:
         print(f"ours {run_id}: config of iteration {best} chosen at {cutoff_date}, forecast from {held_out}", flush=True)
 
 
+def recover_ensemble_weights(
+    individual: dict[str, list[float]], ensemble: list[float]
+) -> tuple[dict[str, float], bool]:
+    """Weights, summing to 1, with ``ensemble = sum_m w_m * individual[m]``; and whether they are unique.
+
+    Least squares on the H horizons plus the sum-to-one row. Raises when no weights reproduce
+    the stored ensemble, which would mean TSci combined the models some other way. When the
+    models' forecasts are collinear the weights are not unique (``False``): the minimum-norm
+    solution still reproduces the stored ensemble but may weight a refit differently.
+    """
+    import numpy as np
+
+    names = list(individual)
+    if not names:
+        raise ValueError("recover_ensemble_weights: no individual forecasts")
+    forecasts = np.array([[float(v) for v in individual[name]] for name in names])
+    target = np.array([float(v) for v in ensemble])
+    if forecasts.shape[1] != target.shape[0]:
+        raise ValueError(
+            f"recover_ensemble_weights: {forecasts.shape[1]} horizons per model but "
+            f"{target.shape[0]} in the ensemble"
+        )
+    design = np.vstack([forecasts.T, np.ones(len(names))])
+    weights, *_ = np.linalg.lstsq(design, np.append(target, 1.0), rcond=None)
+    residual = float(np.max(np.abs(forecasts.T @ weights - target)))
+    scale = max(1.0, float(np.max(np.abs(target))))
+    if residual > ENSEMBLE_RESIDUAL_TOLERANCE * scale:
+        raise ValueError(
+            f"recover_ensemble_weights: no weights reproduce the ensemble of {names} "
+            f"(max residual {residual:.3g})"
+        )
+    unique = int(np.linalg.matrix_rank(design)) == len(names)
+    return dict(zip(names, weights.tolist(), strict=True)), unique
+
+
+def ensemble_forecast(forecasts: dict[str, list[float]], weights: dict[str, float]) -> list[float]:
+    """TSci's weighted average of per-model forecasts, normalized as ``numpy.average`` does."""
+    total = sum(weights.values())
+    horizons = len(next(iter(forecasts.values())))
+    return [sum(weights[name] * float(forecasts[name][h]) for name in weights) / total for h in range(horizons)]
+
+
 def rescore_tsci(tsci_root: Path, tsci_runs: Path, series_dir: Path, out: Path) -> None:
     import pandas as pd
 
@@ -91,18 +147,25 @@ def rescore_tsci(tsci_root: Path, tsci_runs: Path, series_dir: Path, out: Path) 
         entry = by_key.get((location, held_out))
         if entry is None:
             raise ValueError(f"{run_dir.name}: no series for {location} at the next cutoff {held_out} in {series_dir}")
-        model = json.loads((run_dir / "baseline.json").read_text())["model"]
         results = json.loads((run_dir / "results.json").read_text())
-        chosen = results["all_results"][0]["best_hyperparameters"][model]
-
         values = pd.read_csv(series_dir / entry["file"])["OT"].to_numpy(dtype=float)
         window, truth = values[: entry["input_length"]], values[entry["input_length"] :]
+        target = out / "tsci_runs" / f"{location}_{held_out}"
+        target.mkdir(parents=True, exist_ok=True)
+        if not (run_dir / "baseline.json").exists():
+            _rescore_tsci_default_mode(
+                results["all_results"][0], get_model_function, window, truth, entry["horizon"],
+                cutoff_date, held_out, target,
+            )
+            print(f"tsci {run_dir.name}: default-mode ensemble forecast from {held_out}", flush=True)
+            continue
+
+        model = json.loads((run_dir / "baseline.json").read_text())["model"]
+        chosen = results["all_results"][0]["best_hyperparameters"][model]
         predict = get_model_function(model)
         default_forecast = predict({"value": window}, {}, entry["horizon"])
         tuned_forecast = predict({"value": window}, dict(chosen), entry["horizon"])
 
-        target = out / "tsci_runs" / f"{location}_{held_out}"
-        target.mkdir(parents=True, exist_ok=True)
         baseline = {"model": model, "hyperparameters": {}, "predictions": [float(v) for v in default_forecast],
                     "actuals": [float(v) for v in truth]}
         (target / "baseline.json").write_text(json.dumps(baseline, indent=2))
@@ -110,6 +173,38 @@ def rescore_tsci(tsci_root: Path, tsci_runs: Path, series_dir: Path, out: Path) 
                  "aggregated_results": {"individual_predictions": {model: [float(v) for v in tuned_forecast]}}}
         (target / "results.json").write_text(json.dumps(tuned, indent=2))
         print(f"tsci {run_dir.name}: hyperparameters {chosen} forecast from {held_out}", flush=True)
+
+
+def _rescore_tsci_default_mode(
+    result: dict, get_model_function, window, truth, horizon: int,
+    cutoff_date: str, held_out: str, target: Path,
+) -> None:
+    """Refit a default-mode run's selected models and weights at the next cutoff (see module docstring)."""
+    selected = list(result["selected_models"])
+    chosen = {name: dict(result["best_hyperparameters"].get(name) or {}) for name in selected}
+    stored = result["forecast_result"]
+    weights, unique = recover_ensemble_weights(
+        {name: stored["individual_predictions"][name] for name in selected},
+        stored["ensemble_predictions"]["predictions"],
+    )
+    refits = {
+        name: [float(v) for v in get_model_function(name)({"value": window}, chosen[name], horizon)]
+        for name in selected
+    }
+    default_forecast = get_model_function(TSCI_BASELINE_MODEL)({"value": window}, {}, horizon)
+    baseline = {"model": TSCI_BASELINE_MODEL, "hyperparameters": {},
+                "predictions": [float(v) for v in default_forecast], "actuals": [float(v) for v in truth]}
+    (target / "baseline.json").write_text(json.dumps(baseline, indent=2))
+    tuned = {
+        "chosen_at": cutoff_date, "scored_at": held_out, "selected_models": selected,
+        "hyperparameters": chosen, "weights": weights, "weights_unique": unique,
+        "aggregated_results": {
+            "individual_predictions": refits,
+            "ensemble_predictions": {"predictions": ensemble_forecast(refits, weights),
+                                     "method_used": "weighted_average"},
+        },
+    }
+    (target / "results.json").write_text(json.dumps(tuned, indent=2))
 
 
 def main() -> None:

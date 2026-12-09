@@ -15,8 +15,10 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from scripts.comparison.score_comparison import (  # noqa: E402
     common_rows,
+    date_deltas,
     load_our_run,
     load_tsci_runs,
+    overlap_lag,
     summarize,
 )
 
@@ -119,3 +121,53 @@ def test_load_our_run_never_scores_the_national_series(tmp_path):
     frame = load_our_run(tmp_path, truth)
 
     assert set(frame["location"]) == {"51"}
+
+
+# ---- default-mode TSci runs and the paired test (2026-12) -------------------------
+
+
+def test_load_tsci_runs_reads_the_ensemble_of_a_default_mode_run(tmp_path):
+    series_dir, runs_dir = tmp_path / "series", tmp_path / "runs"
+    run_dir = runs_dir / "51_2025-12-27"
+    run_dir.mkdir(parents=True)
+    series_dir.mkdir()
+    manifest = {"files": [{"file": "51_2025-12-27.csv", "location": "51",
+                           "cutoff_date": "2025-12-27", "horizon": 2}]}
+    (series_dir / "manifest.json").write_text(json.dumps(manifest))
+    baseline = {"model": "XGBoost", "predictions": [10.0, 20.0], "actuals": [11.0, 22.0]}
+    (run_dir / "baseline.json").write_text(json.dumps(baseline))
+    results = {"aggregated_results": {
+        "individual_predictions": {"XGBoost": [12.0, 25.0], "ARIMA": [14.0, 21.0]},
+        "ensemble_predictions": {"predictions": [13.0, 23.0]},
+    }}
+    (run_dir / "results.json").write_text(json.dumps(results))
+
+    frame = load_tsci_runs(runs_dir, series_dir)
+
+    final = frame[frame["stage"] == "final"].sort_values("horizon")["predicted"].tolist()
+    assert final == [13.0, 23.0]
+
+
+def _final_rows(cutoff: str, ours: float, tsci: float) -> list[dict]:
+    return [
+        {"location": "51", "cutoff_date": cutoff, "horizon": 1, "framework": "ours", "stage": "final",
+         "predicted": ours, "actual": 100.0},
+        {"location": "51", "cutoff_date": cutoff, "horizon": 1, "framework": "tsci", "stage": "final",
+         "predicted": tsci, "actual": 100.0},
+    ]
+
+
+def test_date_deltas_is_our_final_mae_minus_tsci_final_mae_per_cutoff():
+    rows = _final_rows("2025-12-27", ours=110.0, tsci=130.0) + _final_rows("2026-01-24", ours=140.0, tsci=120.0)
+
+    deltas = date_deltas(pd.DataFrame(rows))
+
+    assert deltas.to_dict() == {"2025-12-27": -20.0, "2026-01-24": 20.0}
+
+
+def test_overlap_lag_is_zero_when_cutoffs_are_a_horizon_apart():
+    assert overlap_lag(["2025-11-29", "2025-12-27", "2026-01-24"], horizon=4) == 0
+
+
+def test_overlap_lag_counts_weekly_cutoffs_that_share_target_weeks():
+    assert overlap_lag(["2025-11-29", "2025-12-06", "2025-12-13"], horizon=4) == 3

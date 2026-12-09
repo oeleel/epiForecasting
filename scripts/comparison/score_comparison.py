@@ -5,13 +5,21 @@ baseline? For every (location, cutoff, horizon) both frameworks forecast, this c
 four point forecasts and scores them with MAE against the same truth:
 
     tsci / baseline   TSci's XGBoost at library defaults, raw series, no LLM
-    tsci / final      TSci's XGBoost after its Curator, Planner and Forecaster
+    tsci / final      TSci's forecast after its Curator, Planner and Forecaster: the tuned
+                      model of a one-model run, or the weighted ensemble of a default-mode
+                      run (``ensemble_predictions``)
     ours / baseline   iteration 0 of `agent improve` (default config)
     ours / final      the best iteration of the same run
 
 MAE, not WIS: TSci returns point forecasts only. Our point forecast is the median.
 Only rows present for all four are scored, so the two frameworks are never compared on
 different locations or dates.
+
+Question B, ours against TSci, is tested with ``agent.significance``: one loss difference per
+forecast date (MAE of our final forecast minus TSci's, over that date's shared rows), because
+rows from one fit are not independent. Diebold-Mariano with ``max_lag`` = the number of later
+cutoffs whose target weeks overlap (0 when cutoffs are at least a horizon apart), and a block
+bootstrap interval for the mean difference. Negative means ours is more accurate.
 
     .venv/bin/python scripts/comparison/score_comparison.py \\
         --tsci-runs outputs/experiments/tsci_comparison/runs \\
@@ -24,16 +32,35 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import sys
 from pathlib import Path
 
 import pandas as pd
 
-__all__ = ["KEY_COLUMNS", "common_rows", "load_our_run", "load_tsci_runs", "main", "summarize"]
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from agent.significance import block_bootstrap_interval, diebold_mariano  # noqa: E402
+
+__all__ = [
+    "KEY_COLUMNS",
+    "common_rows",
+    "date_deltas",
+    "load_our_run",
+    "load_tsci_runs",
+    "main",
+    "overlap_lag",
+    "summarize",
+]
 
 KEY_COLUMNS = ["location", "cutoff_date", "horizon"]
 # US forecasts are invalid for the state-trained model (see CLAUDE.md); never score them.
 EXCLUDED_LOCATIONS = frozenset({"US"})
 FRAMEWORK_STAGES = [("tsci", "baseline"), ("tsci", "final"), ("ours", "baseline"), ("ours", "final")]
+# Fewest forecast dates for which a paired test is reported.
+MIN_TEST_DATES = 3
 
 
 def load_tsci_runs(runs_dir: Path, series_dir: Path) -> pd.DataFrame:
@@ -46,7 +73,11 @@ def load_tsci_runs(runs_dir: Path, series_dir: Path) -> pd.DataFrame:
             continue
         baseline = json.loads((run_dir / "baseline.json").read_text())
         results = json.loads((run_dir / "results.json").read_text())
-        final = results["aggregated_results"]["individual_predictions"][baseline["model"]]
+        aggregated = results["aggregated_results"]
+        if "ensemble_predictions" in aggregated:  # default mode: TSci's weighted ensemble
+            final = aggregated["ensemble_predictions"]["predictions"]
+        else:  # one-model run: the tuned model
+            final = aggregated["individual_predictions"][baseline["model"]]
         if len(final) != entry["horizon"] or len(baseline["predictions"]) != entry["horizon"]:
             raise ValueError(
                 f"{run_dir.name}: expected {entry['horizon']} forecasts, got "
@@ -111,6 +142,50 @@ def summarize(forecasts: pd.DataFrame, by: list[str] | None = None) -> pd.DataFr
     ].reset_index()
 
 
+def date_deltas(shared: pd.DataFrame) -> pd.Series:
+    """Per cutoff: MAE of our final forecast minus TSci's, over that cutoff's shared rows."""
+    final = shared[shared["stage"] == "final"].assign(
+        abs_error=lambda frame: (frame["predicted"] - frame["actual"]).abs()
+    )
+    mae = final.pivot_table(index="cutoff_date", columns="framework", values="abs_error", aggfunc="mean")
+    return (mae["ours"] - mae["tsci"]).sort_index()
+
+
+def overlap_lag(cutoffs: list[str], horizon: int) -> int:
+    """How many later cutoffs share target weeks with a cutoff's forecasts (0 if none)."""
+    if len(cutoffs) < 2:
+        return 0
+    dates = sorted(pd.to_datetime(cutoffs))
+    stride_weeks = min((later - earlier).days for earlier, later in zip(dates, dates[1:])) // 7
+    if stride_weeks < 1:
+        raise ValueError(f"overlap_lag: cutoffs closer than a week: {cutoffs}")
+    return max(0, math.ceil(horizon / stride_weeks) - 1)
+
+
+def _significance_section(shared: pd.DataFrame) -> str:
+    deltas = date_deltas(shared)
+    if len(deltas) < MIN_TEST_DATES:
+        return f"{len(deltas)} forecast dates: too few for a paired test (minimum {MIN_TEST_DATES})."
+    max_lag = overlap_lag(list(deltas.index), int(shared["horizon"].max()))
+    dm = diebold_mariano(deltas.to_list(), max_lag=max_lag)
+    interval = block_bootstrap_interval(deltas.to_list(), block_length=max_lag + 1)
+    lines = [
+        "One loss difference per forecast date: MAE of our final forecast minus TSci's, over the "
+        "rows both forecast that date. Negative means ours is more accurate.",
+        "",
+        "| dates | mean difference | DM statistic | p (two-sided) | "
+        f"{interval.level:.0%} bootstrap interval | max lag |",
+        "|---|---|---|---|---|---|",
+        f"| {dm.n} | {dm.mean_delta:+.2f} | {dm.statistic:+.2f} | {dm.p_value:.3f} | "
+        f"[{interval.low:+.2f}, {interval.high:+.2f}] | {dm.max_lag} ({dm.variance_kernel}) |",
+        "",
+        "| cutoff | MAE difference (ours - TSci) |",
+        "|---|---|",
+        *[f"| {cutoff} | {delta:+.2f} |" for cutoff, delta in deltas.items()],
+    ]
+    return "\n".join(lines)
+
+
 def _markdown(table: pd.DataFrame) -> str:
     formatted = table.copy()
     for column in ("baseline_mae", "final_mae"):
@@ -140,7 +215,7 @@ def main() -> None:
         raise SystemExit("no (location, cutoff, horizon) row is forecast by both frameworks")
 
     sections = [
-        "# TSci vs our framework - XGBoost on the flu data",
+        "# TSci vs our framework on the flu data",
         f"Rows scored: {len(shared) // len(FRAMEWORK_STAGES)} (location, cutoff, horizon) keys "
         f"forecast by both frameworks; {shared['location'].nunique()} locations, "
         f"cutoffs {', '.join(sorted(shared['cutoff_date'].unique()))}. Metric: MAE of the point forecast "
@@ -148,6 +223,7 @@ def main() -> None:
         "## Overall", _markdown(summarize(shared)),
         "## By cutoff", _markdown(summarize(shared, by=["cutoff_date"])),
         "## By horizon", _markdown(summarize(shared, by=["horizon"])),
+        "## Ours against TSci (paired test)", _significance_section(shared),
         "## Our framework on every location it forecast (not comparable with TSci)",
         _markdown(summarize(ours)),
     ]
