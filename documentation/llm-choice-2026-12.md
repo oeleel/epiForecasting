@@ -33,6 +33,28 @@ below changes accordingly: test **Qwen3.8-27B (Q4, about 18 GB) under Ollama on 
 attention kernels fail on the V100, fall back to **Qwen3-32B under Ollama (Q4)** or vLLM 0.19.1 in FP16 across
 4 V100s. Keep the A100 commands for a later, queued run.
 
+## First comparison on Rivanna (2026-12-09)
+
+Jobs 24160577 (`qwen3:8b`) and 24160578 (`qwen3.8:27b`, Q4), both on Ollama 0.40.21 on one V100 each,
+same commit (`ef4351f`, with the repeat guard), same data snapshot, `agent improve` on `xgboost_direct`
+with 52 locations at three cutoffs. WIS on the scored weeks (in-sample: the loop keeps its best iteration
+on the weeks it is scored on, so these are not held-out numbers):
+
+| Cutoff | Baseline | `qwen3:8b` best | `qwen3.8:27b` best |
+|---|---|---|---|
+| 2025-11-29 | 123.6 | 105.9 (-14.3%) | 106.1 (-14.2%) |
+| 2025-12-27 | 131.1 | 131.1 (no gain) | 125.7 (-4.1%) |
+| 2026-01-24 | 102.7 | 99.3 (-3.3%) | 78.4 (-23.6%) |
+| Mean change | | -5.9% | -14.0% |
+| Retrains | | 10 | 14 |
+| Wall time | | 10 min | 31 min |
+
+- Both models returned valid JSON every time (no repair retries) and neither repeated a failed action.
+- The 27B model tried more kinds of action (target transform, tree depth, regularization, floor); the
+  largest gain, the sqrt target transform at 2026-01-24, came from that wider search.
+- One sample per cutoff and per model, so the difference is suggestive, not established. The next step is
+  the same three cutoffs with 2 to 3 repeats per model, scored held-out.
+
 ## Candidates
 
 | Model | Size (total / active) | Licence, release | 1x V100 32 GB | 4x V100 | A100 |

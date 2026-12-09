@@ -58,4 +58,27 @@ XGBoost, ARIMA and Prophet and averaged them), so the 441 series need about 18 G
 
 ## Results
 
-(added when the jobs finish)
+### TSci default mode (status 2026-12-09)
+
+- 15 original series: 15 of 15 done, none failed.
+- 441 scaled series: 369 done, none failed. Ten of the twelve 5-hour shards timed out: later cutoffs
+  have longer series, and runs took up to about 8 minutes, not the 2.5 minutes the first series
+  suggested. The ten shards were resubmitted as jobs 24212075-84 (`tsci-scaled-r*`); the batch skips
+  finished series. Compute so far: about 58 GPU-hours on V100s, against the 18 estimated.
+
+### Our loop on the same split
+
+Jobs 24212085-93 (`ours-<cutoff>`), one `agent improve` per cutoff, `xgboost_direct`, 52 locations,
+`qwen3:8b` on Ollama 0.19.0, commit `f448e60`. Queued on fair-share priority on 2026-12-09.
+
+### Finding: the knowledge bank's 12-week window rule hurts XGBoost every time
+
+The curated rule `train-short-window-on-takeoff` recommends `set_training_window(weeks=12)` in a growth
+phase. In the six LLM-comparison runs (jobs 24160577, 24160578) the agent tried it five times; every time
+WIS roughly doubled (123.6 -> 268.7, 131.1 -> 238.4, 102.7 -> 143.6, and similar) and the change was
+reverted. The October peak-rectification sweep had already measured the same thing: `window_12` was the
+worst configuration tested (WIS 238.3 against a baseline near 121;
+`2026-10-peak-rectification-results.md`). Those sweep results were never imported into the knowledge bank
+the Rivanna runs use (`python -m agent knowledge import-experiment`), so the agent sees the rule but not
+the evidence against it. Whether to keep, scope or retire the rule is the advisor's call; importing the
+experiment entries is mechanical.
