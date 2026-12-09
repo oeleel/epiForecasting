@@ -69,7 +69,20 @@ XGBoost, ARIMA and Prophet and averaged them), so the 441 series need about 18 G
 ### Our loop on the same split
 
 Jobs 24212085-93 (`ours-<cutoff>`), one `agent improve` per cutoff, `xgboost_direct`, 52 locations,
-`qwen3:8b` on Ollama 0.19.0, commit `f448e60`. Queued on fair-share priority on 2026-12-09.
+`qwen3:8b` on Ollama 0.19.0, commit `f448e60` (both loop lanes merged: repeat guard, family windows; the
+XGBoost path's prompts are as in `ef4351f`). Queued on fair-share priority on 2026-12-09. The Rivanna
+checkout is not moved while any of them can still start, so all nine run the same code.
+
+### Scoring
+
+Job 24212835 (`score-scaled`, CPU, `--dependency=afterany` on all TSci and loop jobs) pulls the scoring
+code and runs `scripts/comparison/score_scaled.sh`: TSci's no-LLM XGBoost baselines
+(`tsci_baseline.py`), in-sample scores, both frameworks' chosen configurations refitted at the next
+pinned cutoff (`heldout_rescore.py`; TSci's ensemble weights are recovered exactly from its stored
+forecasts, checked on 391 runs), and held-out scores with the Diebold-Mariano test (forecast date as
+the unit, max lag 0 because the cutoffs are a horizon apart). Output:
+`/scratch/pfw5ty/epiForecasting/tsci_comparison/scaled/{insample,heldout}.md`. Held-out covers the
+first eight cutoffs (the ninth has no next pinned cutoff), so the test has eight dates.
 
 ### Finding: the knowledge bank's 12-week window rule hurts XGBoost every time
 
