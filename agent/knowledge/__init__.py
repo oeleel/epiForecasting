@@ -39,6 +39,7 @@ from agent.knowledge.experiment_import import (
 from agent.knowledge.render import (
     DEFAULT_HEADER,
     EMPTY_BLOCK,
+    guardrails_by_action,
     render_entry_line,
     render_known_facts,
 )
@@ -85,6 +86,7 @@ __all__ = [
     "import_experiment_log",
     "list_curated_files",
     "load_curated_dir",
+    "guardrails_by_action",
     "render_entry_line",
     "render_known_facts",
     "rows_to_entries",

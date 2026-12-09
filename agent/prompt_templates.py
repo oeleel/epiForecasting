@@ -41,7 +41,7 @@ hallucination, so ids must be visible verbatim in the prompt.
 
 import json
 import re
-from typing import Any, Dict, FrozenSet, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Mapping, Optional
 
 from agent.knowledge.render import render_entry_line
 from agent.knowledge.schema import KnowledgeEntry
@@ -607,7 +607,7 @@ def format_known_facts_block(
     entries: Iterable[KnowledgeEntry],
     *,
     omitted: int = 0,
-    available_actions: Optional[FrozenSet[str]] = None,
+    catalog_guardrails: Optional[Mapping[str, Mapping[str, Any]]] = None,
 ) -> str:
     """Render retrieved entries as `- [<id>] <shared entry line>` lines.
 
@@ -615,8 +615,9 @@ def format_known_facts_block(
     id so the proposal prompt and the adapter's KNOWN FACTS block describe an
     entry identically; only the id prefix is added here, because citing by id
     is what this prompt asks the LLM to do. `omitted` > 0 appends an explicit
-    count line, like `render_known_facts`. `available_actions` (the active
-    model's catalog) marks a recommended action the model does not offer.
+    count line, like `render_known_facts`. `catalog_guardrails` (the active
+    model's catalog, as `guardrails_by_action`) marks a recommended action the
+    model does not offer, or a value outside its range.
     Returns `NO_KNOWN_FACTS_TEXT` when there are no entries.
     """
     if not isinstance(omitted, int) or isinstance(omitted, bool) or omitted < 0:
@@ -625,7 +626,7 @@ def format_known_facts_block(
         )
     lines: List[str] = []
     for entry in entries:
-        rendered = render_entry_line(entry, available_actions=available_actions)
+        rendered = render_entry_line(entry, catalog_guardrails=catalog_guardrails)
         if not rendered.startswith(_ENTRY_LINE_BULLET):
             raise ValueError(
                 f"render_entry_line changed its bullet; expected {_ENTRY_LINE_BULLET!r} prefix, "
@@ -782,6 +783,13 @@ def format_action_proposal_prompt(
             cfg_lines.append("XGBoost hyperparameters:")
             for k, v in sorted(xgb.items()):
                 cfg_lines.append(f"  - {k}: {v}")
+        # Every family can set a window, so every prompt says which one is active;
+        # without this line a kept set_training_window was invisible to Agent 2.
+        window = (current_config.get("data") or {}).get("train_window_weeks")
+        if window is None:
+            cfg_lines.append("Training window: all rows (default)")
+        else:
+            cfg_lines.append(f"Training window: last {window} weeks per location")
         target = current_config.get("target", {})
         if target:
             cfg_lines.append(f"Target transform: {target.get('mode', '?')}")

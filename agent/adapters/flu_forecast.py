@@ -21,7 +21,12 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from agent.domain_adapter import DomainAdapter
-from agent.knowledge import KnowledgeBank, RetrievalContext, render_known_facts
+from agent.knowledge import (
+    KnowledgeBank,
+    RetrievalContext,
+    guardrails_by_action,
+    render_known_facts,
+)
 from agent.phase_evaluator import DEFAULT_PHASE_SCHEME, PhaseEvaluator, phase_order
 
 # The family whose knobs live in the legacy config sections (xgboost.*,
@@ -917,7 +922,8 @@ class FluForecastAdapter(DomainAdapter):
         ctx = RetrievalContext(model=family)
         facts = self.knowledge_bank.query(ctx)
         omitted = self.knowledge_bank.count_matching(ctx) - len(facts)
-        available = frozenset(a["name"] for a in self.get_available_actions(config))
         return model_context + render_known_facts(
-            facts, omitted=omitted, available_actions=available
+            facts,
+            omitted=omitted,
+            catalog_guardrails=guardrails_by_action(self.get_available_actions(config)),
         )

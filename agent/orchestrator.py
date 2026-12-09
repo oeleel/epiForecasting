@@ -107,6 +107,7 @@ from agent.knowledge import (
     PROVENANCES,
     KnowledgeEntry,
     RetrievalContext,
+    guardrails_by_action,
 )
 from agent.llm_client import LLMClient
 from agent.phase_evaluator import COVERAGE_TARGET
@@ -899,7 +900,7 @@ class Orchestrator:
             known_facts = format_known_facts_block(
                 retrieved,
                 omitted=omitted,
-                available_actions=frozenset(a["name"] for a in catalog),
+                catalog_guardrails=guardrails_by_action(catalog),
             )
             _log_module.debug("proposal known-facts block:\n%s", known_facts)
             self._log(

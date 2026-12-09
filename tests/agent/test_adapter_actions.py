@@ -624,6 +624,18 @@ def test_domain_context_keeps_try_hints_for_xgboost():
         assert "not available for this model" not in ctx
 
 
+
+def test_domain_context_marks_window_hint_below_the_lstm_minimum():
+    with tempfile.TemporaryDirectory() as tmp:
+        bank = KnowledgeBank.open(DEFAULT_CURATED_DIR, Path(tmp) / "knowledge.db")
+        a = FluForecastAdapter(knowledge_bank=bank)
+
+        ctx = a.get_domain_context(_bank_config("nf_lstm"))
+
+        assert "-> try set_training_window(weeks=12)" not in ctx
+        assert "set_training_window(weeks=12), outside this model's range: weeks must be in [30, 104]" in ctx
+
+
 ALL = [
     test_catalog_has_seven_actions,
     test_apply_adjust_hyperparameter,
@@ -680,6 +692,7 @@ ALL = [
     test_domain_context_marks_legacy_actions_unavailable_for_bank_family,
     test_domain_context_offers_training_window_to_bank_family,
     test_domain_context_keeps_try_hints_for_xgboost,
+    test_domain_context_marks_window_hint_below_the_lstm_minimum,
 ]
 
 

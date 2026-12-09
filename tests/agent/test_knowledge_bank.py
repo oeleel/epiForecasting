@@ -40,6 +40,7 @@ from agent.knowledge import (
     KnowledgeBank,
     KnowledgeEntry,
     RetrievalContext,
+    guardrails_by_action,
     load_curated_dir,
     render_known_facts,
 )
@@ -959,7 +960,7 @@ def _window_entry() -> KnowledgeEntry:
 
 
 def test_render_marks_recommendation_unavailable_for_the_model():
-    text = render_known_facts([_window_entry()], available_actions=frozenset({"stop"}))
+    text = render_known_facts([_window_entry()], catalog_guardrails={"stop": {}})
 
     assert text.splitlines()[1] == (
         "- [C, high] In a sharp takeoff, fit on the last 12 weeks."
@@ -968,11 +969,41 @@ def test_render_marks_recommendation_unavailable_for_the_model():
 
 
 def test_render_keeps_try_when_the_action_is_available():
-    available = frozenset({"set_training_window", "stop"})
+    catalog_guardrails = {"set_training_window": {"weeks": (8, 104)}, "stop": {}}
 
-    text = render_known_facts([_window_entry()], available_actions=available)
+    text = render_known_facts([_window_entry()], catalog_guardrails=catalog_guardrails)
 
     assert text.endswith(" -> try set_training_window(weeks=12)")
+
+
+def test_render_marks_recommended_value_outside_the_model_range():
+    catalog_guardrails = {"set_training_window": {"weeks": (30, 104)}, "stop": {}}
+
+    text = render_known_facts([_window_entry()], catalog_guardrails=catalog_guardrails)
+
+    assert text.endswith(
+        " -> needs set_training_window(weeks=12), outside this model's range: weeks must be in [30, 104]"
+    )
+
+
+def test_render_checks_adjust_hyperparameter_value_against_the_named_param():
+    entry = _entry(
+        id="deep-trees",
+        statement="Deeper trees help at the peak.",
+        payload={"recommendation": {"action": "adjust_hyperparameter",
+                                    "params": {"name": "max_depth", "value": 12}}},
+    )
+    catalog_guardrails = {"adjust_hyperparameter": {"max_depth": (3, 10)}}
+
+    text = render_known_facts([entry], catalog_guardrails=catalog_guardrails)
+
+    assert text.endswith("outside this model's range: max_depth must be in [3, 10]")
+
+
+def test_guardrails_by_action_maps_each_catalog_entry():
+    catalog = [{"name": "set_training_window", "guardrails": {"weeks": (8, 104)}}, {"name": "stop"}]
+
+    assert guardrails_by_action(catalog) == {"set_training_window": {"weeks": (8, 104)}, "stop": {}}
 
 
 def test_render_derived_entry_hides_observation_count():

@@ -192,6 +192,30 @@ def test_action_prompt_with_history_renders_actions():
     assert "adjust_hyperparameter(name=max_depth" in prompt
 
 
+
+def _window_prompt(train_window_weeks):
+    config = {"model": {"family": "nf_lstm", "params": {}}, "data": {"train_window_weeks": train_window_weeks}}
+    return format_action_proposal_prompt(
+        diagnosis=_valid_diagnosis(),
+        history=[],
+        action_catalog=FluForecastAdapter().get_available_actions(config),
+        domain_context="ctx",
+        target_metric="wis",
+        current_config=config,
+    )
+
+
+def test_action_prompt_shows_the_active_training_window():
+    prompt = _window_prompt(52)
+
+    assert "Training window: last 52 weeks per location" in prompt
+
+
+def test_action_prompt_shows_all_rows_when_no_window_is_set():
+    prompt = _window_prompt(None)
+
+    assert "Training window: all rows (default)" in prompt
+
 def test_validate_action_valid_passes():
     catalog = FluForecastAdapter().get_available_actions()
     validate_action_proposal(_valid_action(), catalog)
@@ -332,7 +356,7 @@ def test_format_known_facts_block_marks_action_missing_from_catalog():
         action="set_training_window", params={"weeks": 12},
     )
 
-    block = format_known_facts_block([entry], available_actions=frozenset({"stop"}))
+    block = format_known_facts_block([entry], catalog_guardrails={"stop": {}})
 
     assert block.endswith(" -> needs set_training_window, not available for this model")
 
@@ -388,6 +412,8 @@ def test_validate_action_cited_entries_non_string_item_raises():
 
 
 ALL = [
+    test_action_prompt_shows_the_active_training_window,
+    test_action_prompt_shows_all_rows_when_no_window_is_set,
     test_format_known_facts_block_marks_action_missing_from_catalog,
     test_diagnosis_prompt_includes_required_phrases,
     test_extract_json_bare,
