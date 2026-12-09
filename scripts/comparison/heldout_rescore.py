@@ -133,7 +133,9 @@ def ensemble_forecast(forecasts: dict[str, list[float]], weights: dict[str, floa
     return [sum(weights[name] * float(forecasts[name][h]) for name in weights) / total for h in range(horizons)]
 
 
-def rescore_tsci(tsci_root: Path, tsci_runs: Path, series_dir: Path, out: Path) -> None:
+def rescore_tsci(
+    tsci_root: Path, tsci_runs: Path, series_dir: Path, out: Path, skip_missing_next: bool = False,
+) -> None:
     import pandas as pd
 
     sys.path.insert(0, str(tsci_root.resolve() / "time_series_agent"))
@@ -146,7 +148,11 @@ def rescore_tsci(tsci_root: Path, tsci_runs: Path, series_dir: Path, out: Path) 
         held_out = next_cutoff(cutoff_date)
         entry = by_key.get((location, held_out))
         if entry is None:
-            raise ValueError(f"{run_dir.name}: no series for {location} at the next cutoff {held_out} in {series_dir}")
+            message = f"{run_dir.name}: no series for {location} at the next cutoff {held_out} in {series_dir}"
+            if not skip_missing_next:
+                raise ValueError(message)
+            print(f"skip {message}", flush=True)
+            continue
         results = json.loads((run_dir / "results.json").read_text())
         values = pd.read_csv(series_dir / entry["file"])["OT"].to_numpy(dtype=float)
         window, truth = values[: entry["input_length"]], values[entry["input_length"] :]
@@ -219,12 +225,16 @@ def main() -> None:
     tsci.add_argument("--tsci-runs", type=Path, required=True)
     tsci.add_argument("--series", type=Path, required=True, help="series cut at the NEXT cutoffs")
     tsci.add_argument("--out", type=Path, required=True)
+    tsci.add_argument(
+        "--skip-missing-next", action="store_true",
+        help="skip a run whose next cutoff has no series (the last pinned cutoff), instead of stopping",
+    )
     args = parser.parse_args()
 
     if args.command == "ours":
         rescore_ours(args.runs_dir, args.run_ids, args.out)
     else:
-        rescore_tsci(args.tsci_root, args.tsci_runs, args.series, args.out)
+        rescore_tsci(args.tsci_root, args.tsci_runs, args.series, args.out, args.skip_missing_next)
 
 
 if __name__ == "__main__":
